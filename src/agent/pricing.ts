@@ -51,7 +51,9 @@ export function estimateCostUsd(model: string, usage: TokenUsage): number | unde
 /** "1.234 tokens de entrada, 56 de salida (≈ US$0,0002)" para los logs. */
 export function describeUsage(model: string, usage: TokenUsage): string {
   const cost = estimateCostUsd(model, usage);
-  const cached = usage.cacheRead > 0 ? `, ${usage.cacheRead} del caché` : '';
+  const cached =
+    (usage.cacheRead > 0 ? `, ${usage.cacheRead} leídos del caché` : '') +
+    (usage.cacheWrite > 0 ? `, ${usage.cacheWrite} guardados en caché` : '');
   // Montos chicos con 2 cifras significativas (Haiku cuesta millonésimas por llamada).
   const shown = cost === undefined ? '' : cost < 0.001 ? cost.toPrecision(2) : cost.toFixed(4);
   const price = cost === undefined ? '' : ` (≈ US$${shown})`;

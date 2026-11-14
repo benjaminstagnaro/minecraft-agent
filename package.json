@@ -27,7 +27,8 @@
     "smoke:follow": "tsx scripts/smoke-follow.ts",
     "smoke:collect": "tsx scripts/smoke-collect.ts",
     "smoke:craft": "tsx scripts/smoke-craft.ts",
-    "smoke:place": "tsx scripts/smoke-place.ts"
+    "smoke:place": "tsx scripts/smoke-place.ts",
+    "smoke:agent": "tsx scripts/smoke-agent.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.8.0",

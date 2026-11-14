@@ -31,7 +31,7 @@ describe('parseConfig', () => {
 
 describe('parseConfig: IA', () => {
   // Valor de mentira: estos tests nunca llaman a la API.
-  const KEY = 'sk-ant-de-mentira';
+  const KEY = 'clave-de-mentira';
   const models = { MODELO_RAPIDO: 'claude-haiku-5-5', MODELO_PLANIFICADOR: 'claude-opus-5-5' };
 
   it('sin API key la IA queda apagada (el bot funciona con comandos fijos)', () => {

@@ -2,13 +2,21 @@ import mineflayer, { type Bot } from 'mineflayer';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import type { AppConfig } from '../config.js';
 import { createLogger } from '../logger.js';
+import { Agent } from '../agent/agent.js';
 import { collectBlockTool, isLogName } from '../tools/collectBlock.js';
 import { craftItemTool } from '../tools/craftItem.js';
 import { placeBlockTool } from '../tools/placeBlock.js';
 import { getStatusTool } from '../tools/getStatus.js';
 import { blockPlayerLooksAt } from '../tools/lookAt.js';
 import { ActionRunner } from '../tools/runner.js';
-import { HELP_TEXT, parseCommand, resolveCoordinates, type Command } from './commands.js';
+import { splitChat } from './chat.js';
+import {
+  extractMention,
+  HELP_TEXT,
+  parseCommand,
+  resolveCoordinates,
+  type Command,
+} from './commands.js';
 import { MovementController } from './movement.js';
 import { resolveBlockGroup, resolveItemGroup, spanishName } from './names.js';
 import { isHardcoreLogin } from './safety.js';
@@ -17,9 +25,6 @@ const { pathfinder } = pathfinderPkg;
 
 const log = createLogger('bot');
 const chatLog = createLogger('chat');
-
-// Límite de largo de un mensaje de chat en Minecraft.
-const MAX_CHAT_LENGTH = 256;
 
 export interface BotEnd {
   reason: string;
@@ -50,13 +55,17 @@ export function createAgentBot(config: AppConfig): AgentBot {
 
   let movement: MovementController | undefined;
   let runner: ActionRunner | undefined;
+  /** El cerebro (etapa 3). Sin API key queda apagado y el bot usa solo comandos fijos. */
+  let agent: Agent | undefined;
   let safetyStop = false;
   let doNotReconnect: string | undefined;
 
+  // Un mensaje largo (Claude a veces se extiende) sale en varias partes, no cortado.
   const say = (message: string): void => {
-    const text = message.slice(0, MAX_CHAT_LENGTH);
-    chatLog.info(`${bot.username} → ${text}`);
-    bot.chat(text);
+    for (const part of splitChat(message)) {
+      chatLog.info(`${bot.username} → ${part}`);
+      bot.chat(part);
+    }
   };
 
   // Regla 1, capa 3: si por cualquier motivo entramos a un mundo hardcore, salir YA.
@@ -79,9 +88,26 @@ export function createAgentBot(config: AppConfig): AgentBot {
     if (safetyStop) return;
     movement = new MovementController(bot, createLogger('movimiento'), say);
     runner = new ActionRunner(bot, say);
+    if (config.ai) {
+      agent = new Agent({
+        bot,
+        runner,
+        movement,
+        say,
+        model: config.ai.fastModel,
+        maxSteps: config.ai.maxSteps,
+      });
+      log.info(`IA activa: ${config.ai.fastModel}, máximo ${config.ai.maxSteps} pasos por tarea`);
+    } else {
+      log.info('IA apagada (no hay ANTHROPIC_API_KEY): solo comandos fijos');
+    }
     const p = bot.entity.position;
     log.info(`Apareció en (${p.x.toFixed(0)}, ${p.y.toFixed(0)}, ${p.z.toFixed(0)})`);
-    say(`¡Hola! Soy ${bot.username}, tu agente. Escribe "@bot ayuda" para ver qué sé hacer.`);
+    say(
+      agent
+        ? `¡Hola! Soy ${bot.username}. Háblame normal, empezando con "@bot". Ej: "@bot hazme un pico de madera".`
+        : `¡Hola! Soy ${bot.username}, tu agente. Escribe "@bot ayuda" para ver qué sé hacer.`,
+    );
   });
 
   bot.on('chat', (username, message) => {
@@ -90,10 +116,13 @@ export function createAgentBot(config: AppConfig): AgentBot {
     if (!command) return;
 
     chatLog.info(`${username}: ${message}`, { comando: command.kind });
-    handleCommand(command, username, { bot, movement, runner, say }).catch((error: unknown) => {
-      log.error(`Error al ejecutar "${command.kind}"`, error);
-      say('Algo falló al ejecutar eso. Revisa el log del agente.');
-    });
+    const text = extractMention(message, bot.username) ?? message;
+    handleCommand(command, username, text, { bot, movement, runner, agent, say }).catch(
+      (error: unknown) => {
+        log.error(`Error al ejecutar "${command.kind}"`, error);
+        say('Algo falló al ejecutar eso. Revisa el log del agente.');
+      },
+    );
   });
 
   // Registrar cada vez que pierde vida y sobre qué bloque estaba: así se diagnostican
@@ -124,6 +153,7 @@ export function createAgentBot(config: AppConfig): AgentBot {
   const ended = new Promise<BotEnd>((resolve) => {
     bot.once('end', (reason) => {
       movement?.dispose();
+      void agent?.cancel('el bot se desconectó');
       void runner?.cancel('el bot se desconectó');
       log.info(`Desconectado (${reason})`);
       resolve(doNotReconnect ? { reason, doNotReconnect } : { reason });
@@ -156,6 +186,7 @@ interface CommandContext {
   bot: Bot;
   movement: MovementController;
   runner: ActionRunner;
+  agent: Agent | undefined;
   say: (message: string) => void;
 }
 
@@ -166,9 +197,15 @@ interface CommandContext {
 async function handleCommand(
   command: Command,
   username: string,
+  /** El mensaje tal cual (sin "@bot"): si un comando fijo no lo entiende, se lo pasa a Claude. */
+  text: string,
   ctx: CommandContext,
 ): Promise<void> {
-  const { bot, movement, runner, say } = ctx;
+  const { bot, movement, runner, agent, say } = ctx;
+
+  // Un comando fijo reemplaza a la tarea que estaba haciendo Claude (salvo "ayuda").
+  const fixed = command.kind !== 'help' && command.kind !== 'stop' && command.kind !== 'unknown';
+  if (fixed) await agent?.cancel('reemplazada por una orden nueva');
 
   switch (command.kind) {
     case 'follow':
@@ -180,13 +217,14 @@ async function handleCommand(
       movement.comeTo(username);
       break;
     case 'stop': {
+      const agentWasWorking = (await agent?.cancel('cancelado por el jugador')) ?? false;
       const wasWorking = await runner.cancel('cancelado por el jugador');
-      // Si estaba trabajando, el aviso "Detenido: ..." ya lo da la acción cancelada.
-      movement.stop(wasWorking);
+      // Si estaba trabajando, el aviso "Detenido..." ya lo da la acción (o Claude) cancelada.
+      movement.stop(wasWorking || agentWasWorking);
       break;
     }
     case 'help':
-      say(HELP_TEXT);
+      say(agent ? `${HELP_TEXT} O pídeme lo que quieras con tus palabras.` : HELP_TEXT);
       break;
     case 'status': {
       const result = await runner.run(getStatusTool, {});
@@ -199,6 +237,8 @@ async function handleCommand(
         (name) => bot.registry.blocksByName[name] !== undefined,
       );
       if (!group) {
+        // "junta todos los troncos que puedas": el atajo no lo entiende, Claude sí.
+        if (agent) return agent.handle(username, text);
         say(`No sé qué es "${command.what}". Prueba con troncos, tierra, arena, grava o piedra.`);
         return;
       }
@@ -246,6 +286,7 @@ async function handleCommand(
         (name) => bot.registry.itemsByName[name] !== undefined,
       );
       if (!group) {
+        if (agent) return agent.handle(username, text);
         say(`No sé fabricar "${command.what}". Prueba con tablones, palos, mesa o pico de madera.`);
         return;
       }
@@ -271,6 +312,7 @@ async function handleCommand(
       const names = items?.items ?? blocks?.blocks;
       const label = items?.label ?? blocks?.label ?? command.what;
       if (!names) {
+        if (agent) return agent.handle(username, text);
         say(
           `No sé qué bloque es "${command.what}". Prueba con tierra, adoquines, tablones o troncos.`,
         );
@@ -288,7 +330,9 @@ async function handleCommand(
       break;
     }
     case 'unknown':
-      say(`No entendí "${command.text}". ${HELP_TEXT}`);
+      // Lenguaje natural: lo resuelve Claude (etapa 3). Sin IA, se explica qué comandos hay.
+      if (agent) await agent.handle(username, command.text);
+      else say(`No entendí "${command.text}". ${HELP_TEXT}`);
       break;
   }
 }

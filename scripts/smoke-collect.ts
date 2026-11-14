@@ -28,9 +28,12 @@ import { loadConfig } from '../src/config.js';
 import { ENV_FILE } from './lib/paths.js';
 import { rconCommand, readRconOptions, type RconOptions } from './lib/rcon.js';
 import {
+  buildSpruceAt,
   connectTester,
+  countItems,
   finish,
   HealthWatch,
+  logsInColumn,
   rconExpect,
   record,
   TESTER_NAME,
@@ -119,13 +122,6 @@ async function removeForest(rcon: RconOptions, { ox, oz }: Arena): Promise<void>
   );
 }
 
-/** Cuántos ítems del tipo/etiqueta tiene un jugador (sin quitárselos: `clear ... 0`). */
-async function countItems(rcon: RconOptions, player: string, item: string): Promise<number> {
-  const response = await rconCommand(rcon, `clear ${player} ${item} 0`);
-  const match = /(\d+)/.exec(response);
-  return match ? Number(match[1]) : 0;
-}
-
 async function intactDecoys(rcon: RconOptions, arena: Arena): Promise<number> {
   let intact = 0;
   for (const { x, y, z } of arena.decoys) {
@@ -136,14 +132,8 @@ async function intactDecoys(rcon: RconOptions, arena: Arena): Promise<number> {
 }
 
 /** Troncos que quedan en la columna de un árbol (el roble normal tiene un tronco recto). */
-async function treeLogs(rcon: RconOptions, x: number, z: number, log = 'oak_log'): Promise<number> {
-  let count = 0;
-  for (let y = ARENA_Y + 1; y <= ARENA_Y + 14; y++) {
-    const response = await rconCommand(rcon, `execute if block ${x} ${y} ${z} minecraft:${log}`);
-    if (/passed|superad|correct/i.test(response)) count++;
-  }
-  return count;
-}
+const treeLogs = (rcon: RconOptions, x: number, z: number, log = 'oak_log'): Promise<number> =>
+  logsInColumn(rcon, x, z, ARENA_Y + 1, ARENA_Y + 14, log);
 
 /** Troncos de cada árbol, contando de a uno (en serie, para no saturar RCON). */
 async function countTrees(rcon: RconOptions, arena: Arena): Promise<number[]> {
@@ -165,36 +155,9 @@ async function order(
   return reply;
 }
 
-/**
- * Abeto fijo con copa de hojas naturales (persistent=false). Con 9 troncos (por defecto) los
- * 3 de arriba no se alcanzan desde el suelo: así fue el árbol en que el bot se cayó en el juego.
- */
-async function buildSpruce(rcon: RconOptions, x: number, z: number, height = 9): Promise<number> {
-  const y = ARENA_Y;
-  const leaves = 'spruce_leaves[persistent=false,distance=1]';
-  // Capas de la copa (altura sobre el piso, radio), alternadas como un abeto real.
-  const h = height;
-  const layers = (
-    [
-      [h - 5, 2],
-      [h - 4, 1],
-      [h - 3, 2],
-      [h - 2, 1],
-      [h - 1, 1],
-      [h, 1],
-    ] as [number, number][]
-  ).filter(([dy]) => dy >= 2);
-  await rconExpect(rcon, `fill ${x} ${y + 1} ${z} ${x} ${y + h} ${z} spruce_log`, FILLED);
-  for (const [dy, r] of layers) {
-    await rconExpect(
-      rcon,
-      `fill ${x - r} ${y + dy} ${z - r} ${x + r} ${y + dy} ${z + r} ${leaves} replace air`,
-      FILLED,
-    );
-  }
-  await rconExpect(rcon, `setblock ${x} ${y + h + 1} ${z} ${leaves}`, /changed|cambi/i);
-  return h;
-}
+/** Abeto fijo sobre el piso de la arena (con 9 troncos la punta no se alcanza desde el suelo). */
+const buildSpruce = (rcon: RconOptions, x: number, z: number, height = 9): Promise<number> =>
+  buildSpruceAt(rcon, x, ARENA_Y, z, height);
 
 /** Cuenta (y borra) los bloques de tierra/adoquín que quedaron sobre el piso de la arena. */
 async function removeScaffold(rcon: RconOptions, ox: number, oz: number): Promise<number> {

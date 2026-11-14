@@ -2,6 +2,7 @@ import { collectBlockTool } from './collectBlock.js';
 import { craftItemTool } from './craftItem.js';
 import { placeBlockTool } from './placeBlock.js';
 import { getStatusTool } from './getStatus.js';
+import { lookAroundTool } from './lookAround.js';
 import type { Tool } from './types.js';
 
 /**
@@ -10,6 +11,7 @@ import type { Tool } from './types.js';
  */
 export const TOOLS = [
   getStatusTool,
+  lookAroundTool,
   collectBlockTool,
   craftItemTool,
   placeBlockTool,

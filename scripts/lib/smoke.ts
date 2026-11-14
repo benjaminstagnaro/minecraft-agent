@@ -89,6 +89,71 @@ export async function rconExpect(rcon: RconOptions, command: string, ok: RegExp)
   return response;
 }
 
+// ─────────────────────────────── mundo ───────────────────────────────
+
+const FILLED = /filled|rellen/i;
+
+/** Cuántos ítems del tipo/etiqueta tiene un jugador (sin quitárselos: `clear ... 0`). */
+export async function countItems(rcon: RconOptions, player: string, item: string): Promise<number> {
+  const response = await rconCommand(rcon, `clear ${player} ${item} 0`);
+  const match = /(\d+)/.exec(response);
+  return match ? Number(match[1]) : 0;
+}
+
+/** Troncos de un tipo en la columna (x, z), entre las alturas `fromY` y `toY`. */
+export async function logsInColumn(
+  rcon: RconOptions,
+  x: number,
+  z: number,
+  fromY: number,
+  toY: number,
+  log = 'oak_log',
+): Promise<number> {
+  let count = 0;
+  for (let y = fromY; y <= toY; y++) {
+    const response = await rconCommand(rcon, `execute if block ${x} ${y} ${z} minecraft:${log}`);
+    if (/passed|superad|correct/i.test(response)) count++;
+  }
+  return count;
+}
+
+/**
+ * Abeto fijo sobre el suelo `groundY`, con copa de hojas naturales (persistent=false): para el
+ * bot es un árbol de verdad. Con 9 troncos, los 3 de arriba no se alcanzan desde el suelo.
+ */
+export async function buildSpruceAt(
+  rcon: RconOptions,
+  x: number,
+  groundY: number,
+  z: number,
+  height = 9,
+): Promise<number> {
+  const y = groundY;
+  const h = height;
+  const leaves = 'spruce_leaves[persistent=false,distance=1]';
+  // Capas de la copa (altura sobre el piso, radio), alternadas como un abeto real.
+  const layers = (
+    [
+      [h - 5, 2],
+      [h - 4, 1],
+      [h - 3, 2],
+      [h - 2, 1],
+      [h - 1, 1],
+      [h, 1],
+    ] as [number, number][]
+  ).filter(([dy]) => dy >= 2);
+  await rconExpect(rcon, `fill ${x} ${y + 1} ${z} ${x} ${y + h} ${z} spruce_log`, FILLED);
+  for (const [dy, r] of layers) {
+    await rconExpect(
+      rcon,
+      `fill ${x - r} ${y + dy} ${z - r} ${x + r} ${y + dy} ${z + r} ${leaves} replace air`,
+      FILLED,
+    );
+  }
+  await rconExpect(rcon, `setblock ${x} ${y + h + 1} ${z} ${leaves}`, /changed|cambi/i);
+  return h;
+}
+
 // ─────────────────────────────── probador ───────────────────────────────
 
 /** Conecta el bot probador (verificando antes que sea el servidor de pruebas). */
