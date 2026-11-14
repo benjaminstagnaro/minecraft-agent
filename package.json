@@ -23,12 +23,14 @@
     "server:setup": "tsx scripts/server-setup.ts",
     "server:start": "tsx scripts/server-start.ts",
     "server:cmd": "tsx scripts/server-cmd.ts",
+    "ia:probar": "tsx scripts/ia-probar.ts",
     "smoke:follow": "tsx scripts/smoke-follow.ts",
     "smoke:collect": "tsx scripts/smoke-collect.ts",
     "smoke:craft": "tsx scripts/smoke-craft.ts",
     "smoke:place": "tsx scripts/smoke-place.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "1.8.0",
     "minecraft-data": "3.119.0",
     "minecraft-protocol": "1.68.0",
     "mineflayer": "4.39.0",
