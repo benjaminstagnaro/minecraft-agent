@@ -148,7 +148,10 @@ minecraft-agent/
   - ✅ Loop manual (no el Tool Runner beta): `src/agent/loop.ts` (testeado con un Claude de mentira), `agent.ts` (cada acción pasa por el ActionRunner), `prompt.ts` (system fijo + observación con lo que mira el jugador), `tools.ts` (zod → JSON Schema). Herramientas: get_status, look_around, collect_block, craft_item, place_block, come_to_player, follow_player.
   - ✅ Chat: lo que no es comando fijo va a Claude, y también los comandos fijos que no entienden su objeto. Respuestas largas en varios mensajes.
   - ✅ smoke:agent 5/5 con la API real (≈ US$0,002 la corrida). Regresión con IA activa: craft 8/8, place 9/9, follow 8/8, collect 13/13 (0 llamadas a Claude).
-  - **AL RETOMAR:** prueba de Benjamín en el juego con lenguaje natural (plan en el chat del 2026-11-14); después README y merge.
+  - 1ª prueba de Benjamín con lenguaje natural (2026-11-14), arreglado y reproducido en smoke:agent (8/8): comandos fijos que fallan pasan a Claude ("hazme un pico" sin nada), memoria corta por jugador (`src/agent/memory.ts`), freno si rompe 4 bloques sin ganancia (hojas sin tijeras), nunca picar suelo con >3 de aire debajo (`digHazard` 'hole'), look_around alrededor del jugador + bloques poco comunes, `go_to`. Le gustó: antorchas con "ilumina cerca mío", que usara el hacha solo.
+  - Regresión de comandos fijos: correrla con la IA apagada (`ANTHROPIC_API_KEY= node --import tsx src/index.ts`; la variable vacía tiene prioridad sobre .env).
+  - **AL RETOMAR:** (1) puertas: el pathfinder NO sabe pasar puertas (su `canOpenDoors` solo abre portones de cerca, y trata toda puerta como sólida aunque esté abierta); idea: marcar puertas de madera como transitables al planificar y abrir las cerradas al acercarse. (2) Nueva prueba de Benjamín. (3) README y merge.
+  - Sin herramienta todavía (Claude lo explica bien): esquilar/usar ítems en entidades, huevos de spawn, color de la lana, hornos (etapa 5), pelear.
   - Iterar rápido las fases de árboles altos (5 a 7): `npm run smoke:collect -- --solo-alto`. Logs de depuración: iniciar el agente con `LOG_LEVEL=debug`.
 - Versión del servidor de pruebas: **vanilla 26.1.2** (protocolo 775). Benjamín se conecta con el launcher en **26.1.2**.
   - mineflayer 4.39.0 (última release, sep 2026) llega hasta 26.1.x; 26.3 (protocolo 777) no está soportada.
