@@ -9,6 +9,7 @@ import { placeBlockTool } from '../tools/placeBlock.js';
 import { getStatusTool } from '../tools/getStatus.js';
 import { blockPlayerLooksAt } from '../tools/lookAt.js';
 import { ActionRunner } from '../tools/runner.js';
+import type { ToolResult } from '../tools/types.js';
 import { splitChat } from './chat.js';
 import {
   extractMention,
@@ -203,6 +204,21 @@ async function handleCommand(
 ): Promise<void> {
   const { bot, movement, runner, agent, say } = ctx;
 
+  /**
+   * Si un comando fijo falla por algo que se resuelve planificando (faltan materiales o una
+   * herramienta), Claude toma el pedido con el motivo. Pasó con "hazme un pico de madera" sin
+   * nada en el inventario: el atajo solo decía qué faltaba, en vez de ir a talar.
+   */
+  const escalate = async (result: ToolResult): Promise<boolean> => {
+    if (!agent || result.ok || result.data?.cancelled) return false;
+    await agent.handle(
+      username,
+      text,
+      `lo intenté con un comando rápido y falló: ${result.message}`,
+    );
+    return true;
+  };
+
   // Un comando fijo reemplaza a la tarea que estaba haciendo Claude (salvo "ayuda").
   const fixed = command.kind !== 'help' && command.kind !== 'stop' && command.kind !== 'unknown';
   if (fixed) await agent?.cancel('reemplazada por una orden nueva');
@@ -249,6 +265,8 @@ async function handleCommand(
         count: command.count,
         label: group.label,
       });
+      // Sin la herramienta (ej: piedra sin pico), Claude puede fabricarla primero.
+      if (result.data?.needsTool && (await escalate(result))) break;
       say(result.message);
       break;
     }
@@ -296,6 +314,7 @@ async function handleCommand(
         count: command.count,
         label: group.label,
       });
+      if (await escalate(result)) break;
       say(result.message);
       break;
     }

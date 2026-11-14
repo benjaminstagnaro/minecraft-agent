@@ -7,6 +7,7 @@ import { TOOLS } from '../tools/registry.js';
 import type { ActionRunner } from '../tools/runner.js';
 import type { Tool } from '../tools/types.js';
 import { runAgentLoop, type ToolOutcome } from './loop.js';
+import { ConversationMemory } from './memory.js';
 import { describeUsage } from './pricing.js';
 import { describeSituation, SYSTEM_PROMPT } from './prompt.js';
 import { MOVEMENT_TOOLS, toClaudeTool } from './tools.js';
@@ -14,7 +15,7 @@ import { MOVEMENT_TOOLS, toClaudeTool } from './tools.js';
 const log = createLogger('ia');
 
 /** Acciones que mueven al bot: antes de hacerlas deja de seguir al jugador. */
-const ACTIONS = new Set(['collect_block', 'craft_item', 'place_block']);
+const ACTIONS = new Set(['collect_block', 'craft_item', 'place_block', 'go_to']);
 const COME_TIMEOUT_MS = 60_000;
 /** Si llega a esta distancia del jugador, "ven" cuenta como logrado. */
 const ARRIVED_DISTANCE = 4;
@@ -40,6 +41,7 @@ export class Agent {
   private readonly client: Anthropic;
   private readonly tools: Anthropic.Tool[];
   private readonly byName: Map<string, Tool>;
+  private readonly memory = new ConversationMemory();
   private current: { controller: AbortController; done: Promise<void> } | undefined;
 
   constructor(private readonly deps: AgentDeps) {
@@ -49,11 +51,14 @@ export class Agent {
     this.tools = [...tools.map(toClaudeTool), ...MOVEMENT_TOOLS];
   }
 
-  /** Atiende una orden. Termina cuando la tarea termina (o la cancelan). */
-  async handle(username: string, text: string): Promise<void> {
+  /**
+   * Atiende una orden. Termina cuando la tarea termina (o la cancelan). `note` es contexto
+   * extra para Claude, por ejemplo: "lo intenté con un comando rápido y falló por X".
+   */
+  async handle(username: string, text: string, note?: string): Promise<void> {
     await this.cancel('reemplazada por una orden nueva');
     const controller = new AbortController();
-    const done = this.run(username, text, controller.signal);
+    const done = this.run(username, text, note, controller.signal);
     this.current = { controller, done };
     try {
       await done;
@@ -72,11 +77,22 @@ export class Agent {
     return true;
   }
 
-  private async run(username: string, text: string, signal: AbortSignal): Promise<void> {
+  private async run(
+    username: string,
+    text: string,
+    note: string | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
     const { bot, say, model, maxSteps } = this.deps;
-    log.info(`▶ ${username} pidió: "${text}" (${model}, máx. ${maxSteps} pasos)`);
+    const history = this.memory.history(username);
+    log.info(
+      `▶ ${username} pidió: "${text}" (${model}, máx. ${maxSteps} pasos` +
+        `${history.length > 0 ? `, recuerda ${history.length} mensajes` : ''})`,
+    );
     const request =
-      `${username} dice: "${text}"\n\n` + `Situación actual:\n${describeSituation(bot, username)}`;
+      `${username} dice: "${text}"\n\n` +
+      (note ? `Nota: ${note}\n\n` : '') +
+      `Situación actual:\n${describeSituation(bot, username)}`;
 
     const started = Date.now();
     const result = await runAgentLoop(request, {
@@ -88,9 +104,11 @@ export class Agent {
         this.client.messages.create(params, { signal: abortSignal }),
       runTool: (name, input, abortSignal) => this.runTool(name, input, username, abortSignal),
       onProgress: say,
+      history,
       signal,
       log,
     });
+    this.memory.remember(username, request, result);
 
     // Regla 3: tokens y costo de cada tarea en el log.
     const seconds = ((Date.now() - started) / 1000).toFixed(1);

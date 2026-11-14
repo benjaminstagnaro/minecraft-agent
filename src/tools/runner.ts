@@ -59,7 +59,11 @@ export class ActionRunner {
       await previous.done;
     }
     if (controller.signal.aborted) {
-      return { ok: false, message: `Detenido: ${abortReason(controller.signal)}.` };
+      return {
+        ok: false,
+        message: `Detenido: ${abortReason(controller.signal)}.`,
+        data: { cancelled: true },
+      };
     }
 
     const parsed = tool.input.safeParse(rawInput);
@@ -85,7 +89,11 @@ export class ActionRunner {
       );
     } catch (error) {
       if (isAbortError(error) || controller.signal.aborted) {
-        result = { ok: false, message: `Detenido: ${abortReason(controller.signal)}.` };
+        result = {
+          ok: false,
+          message: `Detenido: ${abortReason(controller.signal)}.`,
+          data: { cancelled: true },
+        };
       } else {
         const detail = error instanceof Error ? error.message : String(error);
         toolLog.error('Error inesperado', error);

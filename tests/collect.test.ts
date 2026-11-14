@@ -157,6 +157,31 @@ describe('digHazard (no lastimarse al picar)', () => {
     );
     expect(hazard?.kind).toBe('lava');
   });
+
+  describe('picar el suelo (tierra, piedra)', () => {
+    const ground = { x: 0, y: 69, z: 0 }; // a la altura bajo los pies, al lado del bot
+    const feet = { x: 1.5, y: 70, z: 0.5 };
+
+    it('sobre una cueva (aire debajo): abriría un hoyo hondo → peligroso', () => {
+      // Lo de la prueba: la tierra de abajo tenía 64 bloques de vacío debajo.
+      const hazard = digHazard(ground, feet, names({}), solidBelow(10));
+      expect(hazard?.kind).toBe('hole');
+      expect(hazard?.message).toMatch(/hoyo de 59 bloques/);
+    });
+
+    it('con suelo firme debajo: seguro (queda un hoyo de 1)', () => {
+      expect(digHazard(ground, feet, names({}), solidBelow(68))).toBeUndefined();
+    });
+
+    it('un hoyo de 3 todavía es seguro (no quita vida al caer)', () => {
+      expect(digHazard(ground, feet, names({}), solidBelow(66))).toBeUndefined();
+    });
+
+    it('los troncos altos no cuentan aunque tengan aire debajo', () => {
+      const highLog = { x: 0, y: 75, z: 0 };
+      expect(digHazard(highLog, feet, names({}), solidBelow(64))).toBeUndefined();
+    });
+  });
 });
 
 describe('cellsUnderFeet (qué bloques lo sostienen)', () => {

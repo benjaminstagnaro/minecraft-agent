@@ -13,6 +13,11 @@ type Block = NonNullable<ReturnType<Bot['blockAt']>>;
 
 const SEARCH_RADIUS = 48;
 const MAX_CONSECUTIVE_FAILURES = 4;
+/**
+ * Si rompe tantos bloques seguidos sin conseguir nada, se detiene. Pasó con "rompe hojas de
+ * abeto": sin tijeras las hojas no sueltan nada y el bot habría pelado el bosque entero.
+ */
+const MAX_DIGS_WITHOUT_GAIN = 4;
 const MAX_TREE_HEIGHT = 32;
 /** Máximo de troncos que consideramos parte de un mismo árbol (los robles oscuros son grandes). */
 const MAX_TREE_BLOCKS = 128;
@@ -33,7 +38,7 @@ export type BlockLookup = (x: number, y: number, z: number) => BlockInfo | undef
 const key = (x: number, y: number, z: number): string => `${x},${y},${z}`;
 
 export interface DigHazard {
-  kind: 'lava' | 'fall';
+  kind: 'lava' | 'fall' | 'hole';
   message: string;
 }
 
@@ -74,6 +79,18 @@ export function digHazard(
     const drop = target.y - ground;
     if (drop > SAFE_DROP) {
       return { kind: 'fall', message: `estoy parado encima y me caería ${drop} bloques` };
+    }
+  }
+
+  // Un bloque del suelo (a la altura de los pies o más abajo) con aire debajo: al picarlo queda
+  // un hoyo hondo donde alguien se puede caer (una cueva). Pasó en la prueba al juntar tierra:
+  // picó alrededor de su hoyo y la tierra cayó 64 bloques. Los troncos altos no cuentan: están
+  // sobre los pies y debajo suele haber aire porque ya talaste los de abajo.
+  if (target.y < Math.floor(feet.y)) {
+    let air = 0;
+    while (air < 64 && !isSolidAt(target.x, target.y - 1 - air, target.z)) air++;
+    if (air + 1 > SAFE_DROP) {
+      return { kind: 'hole', message: `abriría un hoyo de ${air + 1} bloques de profundidad` };
     }
   }
   return undefined;
@@ -332,6 +349,12 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
   const gained = (): number => countDrops() - start;
   const failed = new Set<string>();
   let consecutiveFailures = 0;
+  let digsWithoutGain = 0;
+  // Sin tierra ni adoquines no puede armar un andamio para llegar a la punta de un árbol alto.
+  const scaffoldHint = (): string =>
+    workMovements.scafoldingBlocks.some((id) => bot.inventory.count(id, null) > 0)
+      ? ''
+      : ' Para subir necesito tierra o adoquines en el inventario (no tengo).';
   let checkedHarvest = false;
   // Troncos que quedan del árbol que está talando: se terminan antes de pasar a otro, para no
   // dejar árboles a medias con troncos flotando (lo reportó Benjamín probando en el juego).
@@ -398,20 +421,23 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       const target = pickNextTarget(candidates, here, currentTree);
 
       if (!target && treeOnly) {
-        const left = treeLeft().length;
-        return left === 0
-          ? {
-              ok: true,
-              message: `Listo: talé el árbol completo (junté ${gained()} ${label}).`,
-              data: { gained: gained() },
-            }
-          : {
-              ok: false,
-              message:
-                `Talé parte del árbol (junté ${gained()} ${label}), pero no logro llegar a ` +
-                `${left} troncos.`,
-              data: { gained: gained(), left },
-            };
+        const left = treeLeft();
+        if (left.length === 0) {
+          return {
+            ok: true,
+            message: `Listo: talé el árbol completo (junté ${gained()} ${label}).`,
+            data: { gained: gained() },
+          };
+        }
+        // Dónde quedó lo que no alcanzó (para una orden siguiente como "trata de llegar").
+        const top = left.reduce((a, b) => (b.y > a.y ? b : a));
+        return {
+          ok: false,
+          message:
+            `Talé parte del árbol (junté ${gained()} ${label}), pero no logro llegar a ` +
+            `${left.length} troncos (el más alto en ${top.x} ${top.y} ${top.z}).${scaffoldHint()}`,
+          data: { gained: gained(), left: left.length, highest: { x: top.x, y: top.y, z: top.z } },
+        };
       }
       if (!target) {
         const built =
@@ -432,6 +458,8 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
           return {
             ok: false,
             message: `Para juntar ${label} necesito una herramienta adecuada (ej: un pico) y no tengo.`,
+            // Un comando fijo puede pasarle esto a Claude: él sí puede fabricar el pico primero.
+            data: { needsTool: true },
           };
         }
         checkedHarvest = true;
@@ -466,12 +494,24 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
           `Pico ${fresh.position.toString()} desde ${me.position.toString()} ` +
             `(enSuelo=${String(me.onGround)}, tiempo estimado ${bot.digTime(fresh)} ms)`,
         );
+        const gainedBefore = gained();
         await digBlock(bot, fresh, signal);
         const t3 = Date.now();
         await pickUpDrops(ctx, fresh.position, dropIds, isLeavesAt, isSolidAt);
         const t4 = Date.now();
 
         consecutiveFailures = 0;
+        digsWithoutGain = gained() > gainedBefore ? 0 : digsWithoutGain + 1;
+        if (digsWithoutGain >= MAX_DIGS_WITHOUT_GAIN) {
+          return {
+            ok: false,
+            message:
+              `Rompí ${digsWithoutGain} ${label} seguidos y no soltaron nada que pueda recoger: ` +
+              'puede que necesiten una herramienta especial (por ejemplo, tijeras para las ' +
+              'hojas). Me detuve para no romper más.',
+            data: { gained: gained(), brokenWithoutDrops: digsWithoutGain },
+          };
+        }
         // Lo que queda conectado a este tronco es "el árbol actual".
         const { x, y, z } = fresh.position;
         currentTree = connectedBlocks(neighbors26(x, y, z), isTargetAt);
@@ -503,7 +543,9 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
           return {
             ok: false,
-            message: `Junté ${gained()} de ${args.count} ${label}: no logro llegar a los que quedan.`,
+            message:
+              `Junté ${gained()} de ${args.count} ${label}: no logro llegar a los que quedan.` +
+              scaffoldHint(),
             data: { gained: gained() },
           };
         }

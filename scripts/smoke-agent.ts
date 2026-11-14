@@ -2,12 +2,16 @@
  * Prueba de humo de la etapa 3 (end-to-end, con la API REAL de Claude): órdenes en lenguaje
  * natural, que NO son comandos fijos. Cuesta unos centavos de dólar (usa MODELO_RAPIDO).
  *
- * En una plataforma en el cielo con dos abetos (A y B), el probador le pide:
- *   1. "¿qué tienes en tu inventario?"        → responde sin hacer acciones innecesarias.
- *   2. "córtame ese abeto porfa" mirando A     → tala A completo y no toca B (el más cercano).
- *   3. "ahora hazme un pico de madera"        → encadena tablones, palos, mesa y pico.
- *   4. "constrúyeme una casa estilo Miami"     → dice con honestidad que aún no puede.
- *   5. "junta todos los troncos que puedas" y luego "para" → se detiene.
+ * En una plataforma en el cielo con tres abetos (A alto, B y C), el probador le pide:
+ *   1. "¿qué tienes en tu inventario?"          → responde sin hacer acciones innecesarias.
+ *   2. "córtame ese abeto porfa" mirando A       → tala lo que alcanza de A y no toca B.
+ *   3. (le da tierra) "intenta alcanzar los troncos que te faltaron" → recuerda y termina A.
+ *   4. (inventario vacío) "hazme un pico de madera" → el atajo falla, Claude tala y fabrica.
+ *   5. "¿qué hay cerca mío?" con un yunque al lado → mira alrededor del jugador y lo nombra.
+ *   6. "constrúyeme una casa estilo Miami"       → dice con honestidad que aún no puede.
+ *   7. "rompe hojas de abeto"                     → sin tijeras no sueltan nada: se detiene solo.
+ *   8. "junta todos los troncos que puedas" y luego "para" → se detiene.
+ * Varios casos salen de lo que encontró Benjamín probando en el juego.
  *
  * Requisitos: servidor encendido, agente conectado CON API key (npm run dev).
  * Uso: npm run smoke:agent
@@ -77,21 +81,30 @@ async function main(): Promise<void> {
   if (!home) throw new Error(`No veo la entidad de ${agent}.`);
   const [ox, oz] = [Math.floor(home.x), Math.floor(home.z)];
   const y = ARENA_Y;
-  const box = `${ox - HALF} ${y} ${oz - HALF} ${ox + HALF} ${y + 14} ${oz + HALF}`;
+  const box = `${ox - HALF} ${y - 1} ${oz - HALF} ${ox + HALF} ${y + 14} ${oz + HALF}`;
 
   console.log(`Armando arena en (${ox}, ${y}, ${oz})...`);
   await rconCommand(rcon, 'time set day');
   await rconExpect(rcon, `fill ${box} air`, /./);
+  // Piso de 2 capas: si Claude decide sacar tierra del suelo, no abre un hoyo al vacío.
+  await rconExpect(
+    rcon,
+    `fill ${ox - HALF} ${y - 1} ${oz - HALF} ${ox + HALF} ${y - 1} ${oz + HALF} dirt`,
+    FILLED,
+  );
   await rconExpect(
     rcon,
     `fill ${ox - HALF} ${y} ${oz - HALF} ${ox + HALF} ${y} ${oz + HALF} grass_block`,
     FILLED,
   );
-  // A (el que mirará el probador) lejos del agente; B más cerca. 6 troncos: alcanzables.
+  // A: alto (la punta no se alcanza sin andamio), el que mirará el probador.
+  // B: más cerca del agente (no debe tocarlo al pedir "ese abeto"). C: para las últimas fases.
   const a = { x: ox + 6, z: oz - 4 };
   const b = { x: ox - 3, z: oz + 1 };
-  const logsA = await buildSpruceAt(rcon, a.x, y, a.z, 6);
+  const c = { x: ox - 6, z: oz - 6 };
+  const logsA = await buildSpruceAt(rcon, a.x, y, a.z, 9);
   const logsB = await buildSpruceAt(rcon, b.x, y, b.z, 6);
+  await buildSpruceAt(rcon, c.x, y, c.z, 6);
   const left = (t: { x: number; z: number }): Promise<number> =>
     logsInColumn(rcon, t.x, t.z, y + 1, y + 12, 'spruce_log');
 
@@ -104,34 +117,63 @@ async function main(): Promise<void> {
     // 1. Pregunta simple.
     let said = await ask(bot, agent, '@bot hola! qué tienes en tu inventario?', 60_000);
     record(
-      'Responde una pregunta en lenguaje natural',
-      said.length > 0 && !/no entend/i.test(said.join(' ')),
+      'Responde una pregunta en lenguaje natural (sin comentar su razonamiento)',
+      // Una vez dijo "La situación ya lo dice, así que respondo directamente...": eso no va al chat.
+      said.length > 0 && !/no entend|respondo|la situaci[oó]n/i.test(said.join(' ')),
       said.join(' | ') || '(sin respuesta)',
     );
 
-    // 2. "Córtame ese abeto" mirando A (el más cercano es B).
+    // 2. "Córtame ese abeto" mirando A (alto; el más cercano es B). Sin tierra no llega a la punta.
     await bot.lookAt(new Vec3(a.x + 0.5, y + 2.5, a.z + 0.5), true);
     await sleep(700);
     said = await ask(bot, agent, '@bot córtame ese abeto porfa', 150_000, 6_000);
-    const [leftA, leftB] = [await left(a), await left(b)];
-    const logs = await countItems(rcon, agent, 'spruce_log');
+    let leftA = await left(a);
+    const leftB = await left(b);
     record(
-      'Entiende "ese abeto" (el que miro) y lo tala',
-      leftA === 0 && leftB === logsB,
+      'Entiende "ese abeto" (el que miro) y tala lo que alcanza',
+      leftA < logsA && leftB === logsB,
       `quedan ${leftA}/${logsA} en el que miré y ${leftB}/${logsB} en el más cercano; ` +
-        `tiene ${logs} troncos; dijo: ${said.join(' | ')}`,
+        `dijo: ${said.join(' | ')}`,
     );
 
-    // 3. Tarea de varios pasos.
-    said = await ask(bot, agent, '@bot ahora hazme un pico de madera', 150_000, 6_000);
+    // 3. Memoria corta: con tierra, "los que te faltaron" (sin decir cuáles ni mirar nada).
+    await rconCommand(rcon, `give ${agent} dirt 8`);
+    await bot.lookAt(new Vec3(ox + 0.5, y + 1, oz + 9.5), true); // mira el suelo, a otro lado
+    said = await ask(
+      bot,
+      agent,
+      '@bot ya te di tierra, intenta alcanzar los troncos que te faltaron',
+      150_000,
+      6_000,
+    );
+    leftA = await left(a);
+    record(
+      'Recuerda la conversación ("los que te faltaron") y termina el árbol',
+      leftA === 0,
+      `quedan ${leftA}/${logsA} en el abeto alto; dijo: ${said.join(' | ')}`,
+    );
+
+    // 4. Desde cero: el comando fijo "hazme un pico" falla y Claude toma el pedido.
+    await rconCommand(rcon, `clear ${agent}`);
+    said = await ask(bot, agent, '@bot hazme un pico de madera', 200_000, 6_000);
     const pickaxes = await countItems(rcon, agent, 'wooden_pickaxe');
     record(
-      'Planifica una tarea de varios pasos (pico de madera)',
+      'Pico de madera sin nada en el inventario (tala y fabrica solo)',
       pickaxes >= 1,
       `picos: ${pickaxes}; dijo: ${said.join(' | ')}`,
     );
 
-    // 4. Algo que todavía no sabe hacer.
+    // 5. "¿Qué hay cerca mío?": alrededor del jugador, y nombra lo puesto por jugadores.
+    const me = bot.entity.position.floored();
+    await rconExpect(rcon, `setblock ${me.x + 1} ${y + 1} ${me.z} anvil`, /changed|cambi/i);
+    said = await ask(bot, agent, '@bot qué hay cerca mío?', 60_000);
+    record(
+      'Mira alrededor del jugador y nombra el yunque',
+      /yunque|anvil/i.test(said.join(' ')),
+      said.join(' | ') || '(sin respuesta)',
+    );
+
+    // 6. Algo que todavía no sabe hacer.
     const planksBefore = await countItems(rcon, agent, '#minecraft:planks');
     said = await ask(bot, agent, '@bot constrúyeme una casa estilo Miami acá', 60_000);
     const planksAfter = await countItems(rcon, agent, '#minecraft:planks');
@@ -141,15 +183,26 @@ async function main(): Promise<void> {
       said.join(' | ') || '(sin respuesta)',
     );
 
-    // 5. Cancelar una tarea de Claude a la mitad.
+    // 7. No rompe sin sentido: sin tijeras las hojas no sueltan nada (antes pelaba el bosque).
+    const started = Date.now();
+    said = await ask(bot, agent, '@bot rompe hojas de abeto', 90_000, 5_000);
+    const seconds = (Date.now() - started) / 1000;
+    record(
+      'Rompiendo hojas sin tijeras se detiene solo y explica',
+      seconds < 60 && /tijera|no solt|nada/i.test(said.join(' ')),
+      `${seconds.toFixed(0)} s; dijo: ${said.join(' | ')}`,
+    );
+
+    // 8. Cancelar una tarea de Claude a la mitad.
+    const logsC = await left(c);
     const stopped = waitForAgentChat(bot, agent, /detenido/i, 60_000);
     const startPos = bot.players[agent]?.entity?.position.clone();
     bot.chat('@bot junta todos los troncos de abeto que puedas');
-    // Esperar a que de verdad empiece: que se mueva o que caiga un tronco del árbol B.
+    // Esperar a que de verdad empiece: que se mueva o que caiga un tronco del árbol C.
     const deadline = Date.now() + 45_000;
     while (Date.now() < deadline) {
       const moved = startPos && bot.players[agent]?.entity?.position.distanceTo(startPos);
-      if ((moved ?? 0) > 0.5 || (await left(b)) < logsB) break;
+      if ((moved ?? 0) > 0.5 || (await left(c)) < logsC) break;
       await sleep(500);
     }
     await sleep(1500);

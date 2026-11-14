@@ -41,6 +41,8 @@ export interface AgentLoopOptions {
   runTool: RunTool;
   /** Lo que Claude escribe antes de usar una herramienta ("Voy a talar ese abeto."). */
   onProgress?: (text: string) => void;
+  /** Conversación reciente con este jugador (memoria corta), antes del pedido nuevo. */
+  history?: Anthropic.MessageParam[];
   signal: AbortSignal;
   log: Logger;
 }
@@ -56,6 +58,8 @@ export interface AgentLoopResult {
   /** Herramientas ejecutadas. */
   toolCalls: number;
   usage: TokenUsage;
+  /** Los mensajes de ESTA tarea (pedido, turnos y respuesta final), para la memoria corta. */
+  transcript: Anthropic.MessageParam[];
 }
 
 const DEFAULT_MAX_TOKENS = 8000;
@@ -79,7 +83,8 @@ export async function runAgentLoop(
   options: AgentLoopOptions,
 ): Promise<AgentLoopResult> {
   const { signal, log } = options;
-  const messages: Anthropic.MessageParam[] = [{ role: 'user', content: request }];
+  const history = options.history ?? [];
+  const messages: Anthropic.MessageParam[] = [...history, { role: 'user', content: request }];
   let usage = emptyUsage();
   let steps = 0;
   let toolCalls = 0;
@@ -89,6 +94,7 @@ export async function runAgentLoop(
     steps,
     toolCalls,
     usage,
+    transcript: messages.slice(history.length),
   });
 
   try {
@@ -119,6 +125,7 @@ export async function runAgentLoop(
         (block): block is Anthropic.ToolUseBlock => block.type === 'tool_use',
       );
       if (toolUses.length === 0) {
+        messages.push({ role: 'assistant', content: response.content });
         return finish('done', text || 'Listo.');
       }
       if (response.stop_reason === 'max_tokens') {

@@ -150,7 +150,13 @@ export async function buildSpruceAt(
       FILLED,
     );
   }
-  await rconExpect(rcon, `setblock ${x} ${y + h + 1} ${z} ${leaves}`, /changed|cambi/i);
+  // "Could not set the block" = ya había una hoja igual ahí (de un árbol anterior en el mismo
+  // lugar que aún no se deshace): para la prueba da lo mismo.
+  await rconExpect(
+    rcon,
+    `setblock ${x} ${y + h + 1} ${z} ${leaves}`,
+    /changed|cambi|could not set/i,
+  );
   return h;
 }
 

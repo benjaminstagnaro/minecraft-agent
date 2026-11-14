@@ -166,6 +166,28 @@ describe('runAgentLoop', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('memoria corta: manda la conversación anterior y devuelve la transcripción de esta tarea', async () => {
+    const history: Anthropic.MessageParam[] = [
+      { role: 'user', content: 'córtame ese árbol' },
+      { role: 'assistant', content: [text('Talé 7; no alcancé el de (-25, 71, 168).')] },
+    ];
+    const { callModel, calls } = scripted(reply([text('Voy por ese tronco.')]));
+    const result = await runAgentLoop('intenta alcanzar el que no pudiste', {
+      ...options(callModel, noTools),
+      history,
+    });
+    // Claude ve primero la conversación anterior y después el pedido nuevo.
+    expect(calls[0]!.messages).toEqual([
+      ...history,
+      { role: 'user', content: 'intenta alcanzar el que no pudiste' },
+    ]);
+    // La transcripción es solo de esta tarea y termina con la respuesta de Claude.
+    expect(result.transcript).toEqual([
+      { role: 'user', content: 'intenta alcanzar el que no pudiste' },
+      { role: 'assistant', content: [text('Voy por ese tronco.')] },
+    ]);
+  });
+
   it('respeta un rechazo de seguridad sin ejecutar nada', async () => {
     const { callModel } = scripted(reply([toolUse('collect_block', {})], 'refusal'));
     const result = await runAgentLoop('...', options(callModel, noTools));
