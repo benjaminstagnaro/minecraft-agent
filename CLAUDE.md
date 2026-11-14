@@ -143,7 +143,12 @@ minecraft-agent/
   - Benjamín no probó `pon ... x y z`: dice que nadie escribirá coordenadas. De acuerdo: es para que Claude lo use (etapa 3: "pon una antorcha aquí"; etapa 4: planos). Queda cubierto por smoke:place.
   - 4ª prueba (2026-11-14): `tala este árbol` ✅ (8 troncos) y "para" arriba del pilar ✅ (bajó 4 bloques). Un caso dijo "Ese tronco parece de una construcción" (01:32): preguntado a Benjamín qué miraba; si era un árbol normal, revisar `isNaturalLog`. Detalle: dice "Voy a talar ese árbol" antes de validar el tronco.
   - Pendientes menores: "1 palos" (plural con 1); que el bot se defienda o huya de mobs (Benjamín le pegó 1 de vida para probar).
-- [ ] Etapa 3: Cerebro (siguiente).
+- [ ] Etapa 3: Cerebro (en curso, rama `etapa-3-cerebro`):
+  - ✅ API conectada: SDK `@anthropic-ai/sdk` 1.8.0; `.env` con `MODELO_RAPIDO=claude-haiku-5-5`, `MODELO_PLANIFICADOR=claude-opus-5-5` (etapa 4), `MAX_STEPS=12`. `npm run ia:probar` verifica la key (una llamada mínima por modelo). La key nunca entra a la configuración ni a los logs (con test).
+  - ✅ Loop manual (no el Tool Runner beta): `src/agent/loop.ts` (testeado con un Claude de mentira), `agent.ts` (cada acción pasa por el ActionRunner), `prompt.ts` (system fijo + observación con lo que mira el jugador), `tools.ts` (zod → JSON Schema). Herramientas: get_status, look_around, collect_block, craft_item, place_block, come_to_player, follow_player.
+  - ✅ Chat: lo que no es comando fijo va a Claude, y también los comandos fijos que no entienden su objeto. Respuestas largas en varios mensajes.
+  - ✅ smoke:agent 5/5 con la API real (≈ US$0,002 la corrida). Regresión con IA activa: craft 8/8, place 9/9, follow 8/8, collect 13/13 (0 llamadas a Claude).
+  - **AL RETOMAR:** prueba de Benjamín en el juego con lenguaje natural (plan en el chat del 2026-11-14); después README y merge.
   - Iterar rápido las fases de árboles altos (5 a 7): `npm run smoke:collect -- --solo-alto`. Logs de depuración: iniciar el agente con `LOG_LEVEL=debug`.
 - Versión del servidor de pruebas: **vanilla 26.1.2** (protocolo 775). Benjamín se conecta con el launcher en **26.1.2**.
   - mineflayer 4.39.0 (última release, sep 2026) llega hasta 26.1.x; 26.3 (protocolo 777) no está soportada.
