@@ -39,8 +39,6 @@ export interface AgentLoopOptions {
   maxTokens?: number;
   callModel: CallModel;
   runTool: RunTool;
-  /** Lo que Claude escribe antes de usar una herramienta ("Voy a talar ese abeto."). */
-  onProgress?: (text: string) => void;
   /** Conversación reciente con este jugador (memoria corta), antes del pedido nuevo. */
   history?: Anthropic.MessageParam[];
   signal: AbortSignal;
@@ -135,7 +133,10 @@ export async function runAgentLoop(
 
       // Se devuelve el contenido completo (incluye los bloques de razonamiento) sin tocarlo.
       messages.push({ role: 'assistant', content: response.content });
-      if (text) options.onProgress?.(text);
+      // Lo que escribe junto a una herramienta NO va al chat, solo al log: a veces es su
+      // razonamiento ("Probador me pregunta qué tengo, así que...") y salía tal cual en el juego.
+      // Al chat llega solo la respuesta final.
+      if (text) log.info(`Claude (no va al chat): ${text}`);
 
       const results: Anthropic.ToolResultBlockParam[] = [];
       for (const use of toolUses) {

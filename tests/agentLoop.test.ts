@@ -92,15 +92,14 @@ describe('runAgentLoop', () => {
       reply([text('Listo: junté 3 troncos.')]),
     );
     const runTool = vi.fn<RunTool>().mockResolvedValue({ ok: true, message: 'Listo: junté 3.' });
-    const progress = vi.fn();
-    const result = await runAgentLoop(
-      'junta 3 troncos',
-      options(callModel, runTool, { onProgress: progress }),
-    );
+    const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const result = await runAgentLoop('junta 3 troncos', options(callModel, runTool, { log }));
 
     expect(runTool).toHaveBeenCalledWith('collect_block', { count: 3 }, expect.anything());
-    expect(progress).toHaveBeenCalledWith('Voy a talar.');
+    // Lo escrito junto a la herramienta queda en el log, no en la respuesta para el chat.
+    expect(log.info).toHaveBeenCalledWith('Claude (no va al chat): Voy a talar.');
     expect(result).toMatchObject({ outcome: 'done', steps: 2, toolCalls: 1 });
+    expect(result.reply).toBe('Listo: junté 3 troncos.');
     expect(result.usage.input).toBe(200);
 
     // 2ª llamada: el turno de Claude se devuelve COMPLETO (con el razonamiento) y el resultado

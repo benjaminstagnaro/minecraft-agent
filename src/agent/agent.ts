@@ -103,7 +103,6 @@ export class Agent {
       callModel: (params, abortSignal) =>
         this.client.messages.create(params, { signal: abortSignal }),
       runTool: (name, input, abortSignal) => this.runTool(name, input, username, abortSignal),
-      onProgress: say,
       history,
       signal,
       log,

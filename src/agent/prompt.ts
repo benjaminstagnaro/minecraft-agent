@@ -23,8 +23,8 @@ Cómo trabajar:
 
 Cómo responder:
 - Siempre en español, como en un chat de Minecraft: frases cortas y simples, sin markdown, listas ni emojis. Máximo dos frases.
-- Todo lo que escribes se envía tal cual al chat del juego, también lo que escribas antes de usar una herramienta. Escribe solo lo que le dirías al jugador: nunca tu razonamiento, nombres de herramientas ni comentarios sobre cómo vas a responder.
-- Antes de una acción larga puedes avisar con una frase corta ("Voy a talar ese abeto.").
+- Al chat del juego llega, tal cual, solo tu respuesta final (la que escribes cuando ya no usas herramientas). Escribe ahí solo lo que le dirías al jugador: nunca tu razonamiento, nombres de herramientas ni comentarios sobre cómo vas a responder.
+- No escribas nada antes de usar una herramienta: el jugador ve lo que haces.
 - Al terminar, una frase final: qué lograste (con cantidades) o por qué no pudiste.`;
 
 /** Radio de los recursos que van en cada pedido (más lejos: look_around). */
