@@ -99,11 +99,12 @@ async function main(): Promise<void> {
     reply = await ask('@bot craftea 4 palos');
     record('Palos', /listo: hice 4/i.test(reply) && (await items('stick')) === 4, reply);
 
-    // 3. Pico sin tablones suficientes (tiene 2 de 3): explicar.
+    // 3. Pico sin tablones suficientes (tiene 2 de 3): explicar. El pico acepta cualquier
+    // madera, así que no debe decir "de roble" (eso confundía a Claude).
     reply = await ask('@bot craftea un pico de madera');
     record(
       'Explica qué falta',
-      /me faltan 1 tablones de roble \(tengo 2 de 3\)/i.test(reply),
+      /me faltan 1 tablones de cualquier madera \(tengo 2 de 3\)/i.test(reply),
       reply,
     );
     // Le queda 1 tronco: debe sugerir hacer tablones con él (lo que esperaba Benjamín en el juego).

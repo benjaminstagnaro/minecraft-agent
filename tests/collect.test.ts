@@ -11,6 +11,7 @@ import {
   pickNextTarget,
   positionsInColumn,
   scaffoldToClear,
+  treeLeftNote,
   type BlockInfo,
   type BlockLookup,
 } from '../src/tools/collectBlock.js';
@@ -94,6 +95,27 @@ describe('isNaturalLog: no talar construcciones', () => {
     expect(isLogName('birch_log')).toBe(true);
     expect(isLogName('stripped_oak_log')).toBe(false);
     expect(isLogName('oak_planks')).toBe(false);
+  });
+});
+
+describe('treeLeftNote: avisar que el árbol quedó a medias', () => {
+  it('sin troncos restantes no agrega nada', () => {
+    expect(treeLeftNote([])).toBe('');
+  });
+
+  it('dice cuántos quedan y la posición del más bajo (sirve para seguir con ese árbol)', () => {
+    const left = [
+      { x: 5, y: 206, z: 158 },
+      { x: 5, y: 205, z: 158 },
+      { x: 5, y: 207, z: 158 },
+    ];
+    expect(treeLeftNote(left)).toBe(' En ese árbol quedan 3 troncos (uno en 5 205 158).');
+  });
+
+  it('singular con un solo tronco', () => {
+    expect(treeLeftNote([{ x: 1, y: 70, z: -2 }])).toBe(
+      ' En ese árbol queda 1 tronco (uno en 1 70 -2).',
+    );
   });
 });
 

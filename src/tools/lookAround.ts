@@ -1,3 +1,4 @@
+import type { Bot } from 'mineflayer';
 import { Vec3 } from 'vec3';
 import { z } from 'zod';
 import { knownSpanishName, spanishName } from '../bot/names.js';
@@ -80,6 +81,37 @@ export function isOrdinaryBlock(name: string): boolean {
   return Object.values(INTERESTING).some((matches) => matches(name));
 }
 
+/**
+ * Recursos útiles alrededor de `center` ("troncos: 12 (12 troncos de abeto), el más cercano a
+ * 5 bloques"). También va en la situación de cada pedido: sin esto, con el inventario vacío
+ * Claude le pedía madera al jugador en vez de ir a talar los árboles de al lado.
+ */
+export function describeResources(bot: Bot, center: Vec3, radius: number): string[] {
+  const resources: string[] = [];
+  for (const [label, matches] of Object.entries(INTERESTING)) {
+    const ids = Object.values(bot.registry.blocksByName)
+      .filter((block) => matches(block.name))
+      .map((block) => block.id);
+    if (ids.length === 0) continue;
+    const found = bot.findBlocks({ point: center, matching: ids, maxDistance: radius, count: 200 });
+    if (found.length === 0) continue;
+    const nearest = Math.min(...found.map((p) => p.distanceTo(center)));
+    // Para los troncos, el detalle por tipo de madera (para elegir cuál talar).
+    let detail = '';
+    if (label === 'troncos') {
+      const byType = new Map<string, number>();
+      for (const pos of found) {
+        const name = bot.blockAt(pos)?.name;
+        if (name) byType.set(name, (byType.get(name) ?? 0) + 1);
+      }
+      detail = ` (${[...byType].map(([n, c]) => `${c} ${spanishName(n)}`).join(', ')})`;
+    }
+    const many = found.length >= 200 ? 'más de 200' : String(found.length);
+    resources.push(`${label}: ${many}${detail}, el más cercano a ${nearest.toFixed(0)} bloques`);
+  }
+  return resources;
+}
+
 const LIVING_TYPES = new Set([
   'player',
   'hostile',
@@ -125,28 +157,7 @@ export const lookAroundTool: Tool<typeof input> = {
     const find = (matching: number[] | ((block: { name: string }) => boolean), count: number) =>
       bot.findBlocks({ point: center, matching, maxDistance: radius, count });
 
-    const resources: string[] = [];
-    for (const [label, matches] of Object.entries(INTERESTING)) {
-      const ids = Object.values(bot.registry.blocksByName)
-        .filter((block) => matches(block.name))
-        .map((block) => block.id);
-      if (ids.length === 0) continue;
-      const found = find(ids, 200);
-      if (found.length === 0) continue;
-      const nearest = Math.min(...found.map((p) => p.distanceTo(center)));
-      // Para los troncos, el detalle por tipo de madera (para elegir cuál talar).
-      let detail = '';
-      if (label === 'troncos') {
-        const byType = new Map<string, number>();
-        for (const pos of found) {
-          const name = bot.blockAt(pos)?.name;
-          if (name) byType.set(name, (byType.get(name) ?? 0) + 1);
-        }
-        detail = ` (${[...byType].map(([n, c]) => `${c} ${spanishName(n)}`).join(', ')})`;
-      }
-      const many = found.length >= 200 ? 'más de 200' : String(found.length);
-      resources.push(`${label}: ${many}${detail}, el más cercano a ${nearest.toFixed(0)} bloques`);
-    }
+    const resources = describeResources(bot, center, radius);
 
     // Otros bloques poco comunes (lo que suele haber puesto un jugador), los más cercanos primero.
     const others = new Map<string, { count: number; nearest: number }>();

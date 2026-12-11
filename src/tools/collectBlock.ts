@@ -205,6 +205,19 @@ export function pickNextTarget<T extends Positioned>(
   )[0];
 }
 
+/**
+ * Aviso de los troncos que quedan en un árbol talado a medias porque ya se juntó lo pedido
+ * (ej: Claude pidió 4 y el árbol tenía 9). Sin esto, la orden siguiente ("alcanza los que te
+ * faltaron") no sabía que el árbol seguía en pie y talaba todos los de alrededor (pasó en
+ * smoke:agent). Da la posición del más bajo: sirve como `tree` para seguir con ese árbol.
+ */
+export function treeLeftNote(left: readonly Point[]): string {
+  if (left.length === 0) return '';
+  const low = left.reduce((a, b) => (b.y < a.y ? b : a));
+  const remaining = left.length === 1 ? 'queda 1 tronco' : `quedan ${left.length} troncos`;
+  return ` En ese árbol ${remaining} (uno en ${low.x} ${low.y} ${low.z}).`;
+}
+
 /** Claves de las posiciones candidatas en la misma columna (x, z): el "árbol" completo. */
 export function positionsInColumn(
   x: number,
@@ -261,8 +274,9 @@ const input = z.object({
     .object({ x: z.number().int(), y: z.number().int(), z: z.number().int() })
     .optional()
     .describe(
-      'Opcional: talar SOLO el árbol que tiene un tronco en esta posición (completo, hasta ' +
-        '`count`). Ej: el árbol que está mirando el jugador.',
+      'Opcional: talar SOLO el árbol que tiene un tronco en esta posición (hasta `count`; para ' +
+        'el árbol completo usa count 64, se detiene al terminarlo). Ej: el árbol que mira el ' +
+        'jugador, o uno que quedó a medias (usa la posición de un tronco que quedó).',
     ),
 });
 
@@ -273,7 +287,8 @@ export const collectBlockTool: Tool<typeof input> = {
     'disponible y recoge lo que sueltan, hasta conseguir `count` ítems. Solo tala troncos de ' +
     'árboles naturales (nunca de construcciones). Falla con explicación si no hay más bloques, ' +
     'si falta la herramienta adecuada (ej: pico para piedra) o si el inventario está lleno. ' +
-    'Con `tree`, tala solo ese árbol, de abajo hacia arriba, hasta terminarlo.',
+    'Con `tree`, tala solo ese árbol, de abajo hacia arriba, hasta terminarlo. Sin `tree` tala ' +
+    'cualquier árbol cercano: para seguir con uno que quedó a medias, pasa `tree`.',
   input,
   timeoutMs: 5 * 60_000,
   run: collect,
@@ -552,10 +567,12 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       }
     }
 
+    // Con `tree` y menos de lo que tenía el árbol: avisar que quedó a medias y dónde.
+    const left = treeOnly ? treeLeft() : [];
     return {
       ok: true,
-      message: `Listo: junté ${gained()} ${label}.`,
-      data: { gained: gained(), total: countDrops() },
+      message: `Listo: junté ${gained()} ${label}.${treeLeftNote(left)}`,
+      data: { gained: gained(), total: countDrops(), treeLeft: left.length },
     };
   } finally {
     // Termine como termine, también si lo cancelan ("para", "sígueme"): bajar del andamio y no

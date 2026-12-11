@@ -36,6 +36,8 @@ export interface Missing {
   have?: number;
   /** Cuántos pide la receta en total. */
   need?: number;
+  /** Nombre para mostrar en vez del del ítem (ej: "tablones de cualquier madera"). */
+  label?: string;
 }
 
 export function missingIngredients(ingredients: Ingredient[], times: number): Missing[] {
@@ -53,7 +55,7 @@ export function missingIngredients(ingredients: Ingredient[], times: number): Mi
 export function describeMissing(missing: Missing[]): string {
   const parts = missing.map((m) => {
     const detail = m.have && m.need ? ` (tengo ${m.have} de ${m.need})` : '';
-    return `${m.count} ${spanishName(m.name)}${detail}`;
+    return `${m.count} ${m.label ?? spanishName(m.name)}${detail}`;
   });
   return parts.length <= 1
     ? (parts[0] ?? '')
@@ -307,9 +309,10 @@ function affords(bot: Bot, ...needs: Map<number, number>[]): boolean {
 }
 
 function explainMissing(bot: Bot, itemIds: number[], count: number): string {
-  let best:
-    | { missing: { name: string; count: number }[]; total: number; have: number; common: number }
-    | undefined;
+  let best: { missing: Missing[]; total: number; have: number; common: number } | undefined;
+  // Tipos de tablón que aceptan las recetas. Si hay varios (pico, palos, mesa), cualquier
+  // madera sirve: decir "tablones de roble" confundía (Claude buscaba solo robles).
+  const planks = new Set<string>();
   for (const id of itemIds) {
     for (const recipe of bot.recipesAll(id, null, true)) {
       const times = Math.ceil(count / recipe.result.count);
@@ -320,6 +323,7 @@ function explainMissing(bot: Bot, itemIds: number[], count: number): string {
           perCraft: -d.count,
           have: bot.inventory.count(d.id, null),
         }));
+      for (const i of ingredients) if (i.name.endsWith('_planks')) planks.add(i.name);
       const missing = missingIngredients(ingredients, times);
       const total = missing.reduce((sum, m) => sum + m.count, 0);
       // Empates: preferir la variante con ingredientes que ya tengo (tablones de roble si
@@ -336,7 +340,13 @@ function explainMissing(bot: Bot, itemIds: number[], count: number): string {
     }
   }
   if (!best) return 'no conozco ninguna receta para eso';
-  return `me faltan ${describeMissing(best.missing)}${craftHint(bot, best.missing)}`;
+  const missing =
+    planks.size > 1
+      ? best.missing.map((m) =>
+          m.name.endsWith('_planks') ? { ...m, label: 'tablones de cualquier madera' } : m,
+        )
+      : best.missing;
+  return `me faltan ${describeMissing(missing)}${craftHint(bot, missing)}`;
 }
 
 /**
