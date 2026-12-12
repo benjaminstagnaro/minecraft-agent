@@ -66,6 +66,36 @@ describe('ActionRunner', () => {
     expect(await runner.cancel()).toBe(false); // ya no hay nada que cancelar
   });
 
+  it('un segundo "para" corta también la limpieza (ej: bajar del andamio)', async () => {
+    // Herramienta que, al cancelarla, "limpia" hasta que llegue forceStop (o 10 s).
+    const cleaning: Tool<z.ZodObject<{ ms: z.ZodNumber }>> = {
+      name: 'con-limpieza',
+      description: 'limpia al cancelar',
+      input: z.object({ ms: z.number() }),
+      timeoutMs: 20_000,
+      async run({ signal, forceStop }, { ms }) {
+        try {
+          await wait(ms, signal);
+        } catch {
+          const stops = [AbortSignal.timeout(10_000)];
+          if (forceStop) stops.push(forceStop);
+          await wait(10_000, AbortSignal.any(stops)).catch(() => undefined);
+        }
+        return { ok: false, message: 'Detenido: limpié.', data: { cancelled: true } };
+      },
+    };
+    const runner = new ActionRunner(fakeBot().bot, () => undefined);
+    const running = runner.run(cleaning, { ms: 10_000 });
+    await wait(10, new AbortController().signal);
+    const first = runner.cancel('cancelado por el jugador'); // empieza a limpiar
+    await wait(10, new AbortController().signal);
+    const started = Date.now();
+    expect(await runner.cancel('cancelado por el jugador')).toBe(true); // insiste
+    await first;
+    expect(Date.now() - started).toBeLessThan(1_000); // no esperó los 10 s de limpieza
+    expect((await running).message).toBe('Detenido: limpié.');
+  });
+
   it('una orden nueva reemplaza a la anterior', async () => {
     const runner = new ActionRunner(fakeBot().bot, () => undefined);
     const first = runner.run(slowTool(), { ms: 10_000 });

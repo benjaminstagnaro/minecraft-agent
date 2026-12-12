@@ -7,6 +7,8 @@ import type { Tool, ToolResult } from './types.js';
 interface RunningAction {
   tool: Tool;
   controller: AbortController;
+  /** Segundo "para": cortar también la limpieza (ver `ToolContext.forceStop`). */
+  force: AbortController;
   done: Promise<ToolResult>;
 }
 
@@ -38,8 +40,9 @@ export class ActionRunner {
     // correr a la vez peleándose el pathfinder (lo detectó un test).
     const previous = this.current;
     const controller = new AbortController();
-    const done = this.execute(tool, rawInput, controller, previous);
-    this.current = { tool, controller, done };
+    const force = new AbortController();
+    const done = this.execute(tool, rawInput, controller, force.signal, previous);
+    this.current = { tool, controller, force, done };
 
     return done.then((result) => {
       if (this.current?.done === done) this.current = undefined;
@@ -51,6 +54,7 @@ export class ActionRunner {
     tool: Tool<I>,
     rawInput: unknown,
     controller: AbortController,
+    forceStop: AbortSignal,
     previous: RunningAction | undefined,
   ): Promise<ToolResult> {
     // Una orden nueva reemplaza a la anterior: esperar a que suelte todo antes de empezar.
@@ -84,7 +88,7 @@ export class ActionRunner {
     let result: ToolResult;
     try {
       result = await tool.run(
-        { bot: this.bot, log: toolLog, signal: controller.signal, say: this.say },
+        { bot: this.bot, log: toolLog, signal: controller.signal, forceStop, say: this.say },
         parsed.data,
       );
     } catch (error) {
@@ -114,11 +118,16 @@ export class ActionRunner {
     return result;
   }
 
-  /** Cancela la acción en curso (si hay) y espera a que termine de soltar todo. */
+  /**
+   * Cancela la acción en curso (si hay) y espera a que termine de soltar todo. Si ya estaba
+   * cancelada (un segundo "para" mientras limpia), corta también la limpieza: el jugador
+   * insiste y no quiere esperar (Benjamín dijo "para" dos veces en un lago y tardó 12 s).
+   */
   async cancel(reason = 'cancelado por el jugador'): Promise<boolean> {
     const current = this.current;
     if (!current) return false;
-    current.controller.abort(reason);
+    if (current.controller.signal.aborted) current.force.abort(reason);
+    else current.controller.abort(reason);
     await current.done;
     return true;
   }

@@ -14,12 +14,13 @@
  *   5. Un abeto de 9 troncos (la punta no se alcanza desde el suelo) con tierra en el
  *      inventario: lo tala entero sin lastimarse y termina en el suelo.
  *   6. "tala este árbol" mirando un abeto alto: tala ESE (no el más cercano) y lo recoge.
- *   7. "para" estando arriba de su andamio: baja y quita la tierra igual.
+ *   7. "para" estando arriba de su andamio: avisa al tiro, baja y quita la tierra igual.
+ *   8. "para" dos veces mientras baja: se detiene ya (aunque quede arriba).
  * Al terminar borra el bosquecito y los ítems sueltos.
  *
  * Requisitos: servidor encendido (npm run server:start) y agente conectado (npm run dev).
  * Uso: npm run smoke:collect            (todo)
- *      npm run smoke:collect -- --solo-alto   (solo las fases 5 a 7)
+ *      npm run smoke:collect -- --solo-alto   (solo las fases 5 a 8)
  */
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Bot } from 'mineflayer';
@@ -301,12 +302,22 @@ async function stopOnScaffoldPhase(
   };
   const elevated = await waitFor(standingHigh, 120_000, 100);
   await sleep(300);
+  const notice = waitForAgentChat(bot, agentName, /quito el andamio/i, 10_000);
   const stopReply = waitForAgentChat(bot, agentName, /detenido/i, 30_000);
+  const saidAt = Date.now();
   bot.chat('@bot para');
+  // Benjamín: "no hizo caso al primer 'para' o se demoró". Ahora avisa al tiro.
+  const noticed = await notice;
+  const noticeMs = Date.now() - saidAt;
   const stopped = await stopReply;
   await sleep(1500);
   const feet = bot.players[agentName]?.entity?.position;
   const scaffold = await removeScaffold(rcon, ox, oz);
+  record(
+    'Con "para" arriba del andamio: avisa al tiro',
+    noticed !== null && noticeMs < 2_000,
+    `avisó "${noticed ?? 'nada'}" a los ${noticeMs} ms`,
+  );
   record(
     'Con "para" arriba del andamio: baja y quita la tierra',
     working !== null &&
@@ -319,7 +330,55 @@ async function stopOnScaffoldPhase(
   );
 }
 
-/** Con `--solo-alto` corre solo las fases de árboles altos (5 a 7), para iterar rápido. */
+/**
+ * Fase "para, para": si el jugador insiste mientras baja del andamio, se detiene ya (aunque
+ * quede arriba). Con un "para" en un lago, Benjamín esperó 12 s y lo repitió.
+ */
+async function doubleStopPhase(
+  bot: Bot,
+  rcon: RconOptions,
+  agentName: string,
+  ox: number,
+  oz: number,
+): Promise<void> {
+  const a = { x: ox - 8, z: oz + 1 }; // donde estaba el abeto de la fase 5 (ya talado)
+  await buildSpruce(rcon, a.x, a.z);
+  await rconCommand(rcon, `clear ${agentName}`);
+  await rconCommand(rcon, `give ${agentName} dirt 8`);
+  await rconCommand(rcon, `tp ${agentName} ${ox - 3.5} ${ARENA_Y + 1} ${oz + 3.5}`);
+  await sleep(2000);
+  await lookAtTrunk(bot, a.x, a.z);
+
+  await order(bot, agentName, '@bot tala este árbol', /voy a talar/i, 5_000);
+  const standingHigh = (): boolean => {
+    const y = bot.players[agentName]?.entity?.position.y ?? 0;
+    return y >= ARENA_Y + 3 && Math.abs(y - Math.round(y)) < 0.01;
+  };
+  const elevated = await waitFor(standingHigh, 120_000, 100);
+  await sleep(300);
+  const notice = waitForAgentChat(bot, agentName, /quito el andamio/i, 10_000);
+  const stopReply = waitForAgentChat(bot, agentName, /detenido/i, 30_000);
+  bot.chat('@bot para');
+  const noticed = await notice;
+  const secondAt = Date.now();
+  bot.chat('@bot para');
+  const stopped = await stopReply;
+  const stopMs = Date.now() - secondAt;
+  await sleep(1000);
+  // Si cortó la limpieza, sigue arriba del pilar (es lo que pidió el jugador al insistir).
+  const feetY = bot.players[agentName]?.entity?.position.y ?? 0;
+  record(
+    'Con "para" dos veces: se detiene ya (sin terminar de bajar)',
+    elevated && noticed !== null && stopped !== null && stopMs < 3_000 && feetY >= ARENA_Y + 2,
+    `subió: ${String(elevated)}; avisó: ${String(noticed !== null)}; respondió ` +
+      `"${stopped ?? 'nada'}" a los ${stopMs} ms del 2º "para"; pies en y=${feetY.toFixed(2)}`,
+  );
+  // Puede quedar arriba del pilar (es lo que pidió el jugador): bajarlo y limpiar.
+  await rconCommand(rcon, `tp ${agentName} ${ox + 0.5} ${ARENA_Y + 1} ${oz + 0.5}`);
+  await removeScaffold(rcon, ox, oz);
+}
+
+/** Con `--solo-alto` corre solo las fases de árboles altos (5 a 8), para iterar rápido. */
 const ONLY_TALL = process.argv.includes('--solo-alto');
 
 async function tallPhases(
@@ -335,6 +394,8 @@ async function tallPhases(
   await chopLookedPhase(bot, rcon, agentName, ox, oz);
   // ── 7. "Para" estando arriba del andamio ───────────────────────────────────
   await stopOnScaffoldPhase(bot, rcon, agentName, ox, oz);
+  // ── 8. "Para" dos veces: no esperar la limpieza ───────────────────────────
+  await doubleStopPhase(bot, rcon, agentName, ox, oz);
 }
 
 async function main(): Promise<void> {

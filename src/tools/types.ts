@@ -25,6 +25,11 @@ export interface ToolContext {
   log: Logger;
   /** Se activa con "@bot para", con una orden nueva o al vencer el tiempo máximo. */
   signal: AbortSignal;
+  /**
+   * Se activa con un SEGUNDO "para" mientras la herramienta aún limpia (ej: baja de su
+   * andamio): el jugador insiste, hay que soltar todo ya.
+   */
+  forceStop?: AbortSignal;
   /** Para avisos de progreso en el chat (con moderación). */
   say: (message: string) => void;
 }

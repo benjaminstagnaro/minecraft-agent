@@ -638,8 +638,18 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
     // Termine como termine, también si lo cancelan ("para", "sígueme"): bajar del andamio y no
     // dejar la tierra puesta (lo vio Benjamín). El ejecutor espera a que esto termine antes de
     // la orden siguiente, así que no se cruza con ella. Es seguro: baja de a 1 bloque.
+    // Si lo cancelaron, avisar al tiro: si no, parece que no hace caso mientras baja.
+    // Un segundo "para" (forceStop) corta la limpieza.
     if (placedByMe.size > 0) {
-      const cleanup = signal.aborted ? AbortSignal.timeout(20_000) : signal;
+      let cleanup = signal;
+      if (signal.aborted) {
+        ctx.say(
+          'Paro: primero quito el andamio que puse (dime "para" otra vez si no quieres esperar).',
+        );
+        const stops = [AbortSignal.timeout(10_000)];
+        if (ctx.forceStop) stops.push(ctx.forceStop);
+        cleanup = AbortSignal.any(stops);
+      }
       await climbDown({ ...ctx, signal: cleanup }, isOwn, isLeavesAt, isSolidAt, placedByMe).catch(
         (error: unknown) => log.warn('No pude bajar del andamio', error),
       );
@@ -654,11 +664,17 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
  * `pathfinder.stop()` no frena en seco; termina el movimiento en curso (ej: saltar y poner
  * un bloque del pilar), que se cruzaba con lo siguiente que hacía el bot.
  */
+/** ¿Está en el agua? (prismarine-physics lo calcula, pero los tipos de mineflayer no lo traen) */
+const inWater = (bot: Bot): boolean =>
+  (bot.entity as typeof bot.entity & { isInWater?: boolean }).isInWater === true;
+
 async function settle(bot: Bot, signal: AbortSignal, timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const busy = bot.pathfinder.isMoving() || bot.pathfinder.isBuilding();
-    if (!busy && bot.entity.onGround) return;
+    // En el agua nunca "toca el suelo": esperar no sirve y gastaba los 3 s enteros cada vez
+    // (con un "para" en un lago tardó 12 s en detenerse).
+    if (!busy && (bot.entity.onGround || inWater(bot))) return;
     await wait(100, signal);
   }
 }
@@ -690,8 +706,10 @@ async function climbDown(
       if (block && block.boundingBox === 'block') await digBlock(bot, block, signal);
       placed.delete(key(x, y, z));
     }
-    // Esperar a caer y tocar suelo antes de mirar de nuevo qué hay bajo los pies.
+    // Esperar a caer y tocar suelo antes de mirar de nuevo qué hay bajo los pies (en el agua
+    // no toca suelo: no esperar).
     for (let i = 0; i < 30; i++) {
+      if (inWater(bot)) break;
       if (bot.entity.onGround && bot.entity.position.y < before - 0.5) break;
       await wait(100, signal);
     }
