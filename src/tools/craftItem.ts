@@ -69,7 +69,10 @@ const input = z.object({
     .array(z.string().min(1))
     .min(1)
     .max(20)
-    .describe('IDs de ítem; sirve cualquiera, ej: todos los tipos de tablones'),
+    .describe(
+      'Variantes de UN mismo ítem (sirve cualquiera), ej: todos los tipos de tablones. Para ' +
+        'cosas distintas (palos y un pico), una llamada por cada una.',
+    ),
   count: z.number().int().min(1).max(64).describe('Cuántas unidades conseguir como mínimo'),
   label: z.string().optional().describe('Nombre para mostrar en el chat'),
 });
@@ -110,10 +113,16 @@ async function craft(ctx: ToolContext, args: z.infer<typeof input>): Promise<Too
       .sort((a, b) => abundance(b) - abundance(a))[0];
 
   // 1) ¿Se puede en la cuadrícula 2x2 del inventario?
+  // El mensaje dice lo que de verdad salió de la receta, no la etiqueta pedida: Claude pidió
+  // ["spruce_pressure_plate", "stick"] con etiqueta "palos", hizo placas de presión y la
+  // herramienta respondía "hice 2 palos".
+  const madeName = (recipe: Recipe): string =>
+    spanishName(bot.registry.items[recipe.result.id]?.name ?? label);
+
   const inventoryRecipe = pickRecipe(null);
   if (inventoryRecipe) {
     await runCraft(ctx, inventoryRecipe, args.count, undefined);
-    return done(countTargets() - before, label);
+    return done(countTargets() - before, madeName(inventoryRecipe));
   }
 
   // 2) ¿Se puede con mesa de crafteo?
@@ -140,7 +149,7 @@ async function craft(ctx: ToolContext, args: z.infer<typeof input>): Promise<Too
       );
       await runCraft(ctx, recipe, args.count, table.block);
       const note = table.placed ? ' (puse una mesa de crafteo aquí)' : '';
-      return done(countTargets() - before, label, note);
+      return done(countTargets() - before, madeName(recipe), note);
     }
   }
 

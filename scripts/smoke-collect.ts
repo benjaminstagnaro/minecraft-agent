@@ -276,6 +276,17 @@ async function chopLookedPhase(
 }
 
 /**
+ * ¿Está parado SOBRE su andamio (tierra), a una altura entera de al menos `minY`? No basta con
+ * estar alto: a veces alcanza los troncos desde el suelo o se para en hojas, y entonces no hay
+ * andamio que quitar (la prueba fallaba sin que el bot hiciera nada malo).
+ */
+function onOwnScaffold(bot: Bot, agentName: string, minY: number): boolean {
+  const feet = bot.players[agentName]?.entity?.position;
+  if (!feet || feet.y < minY || Math.abs(feet.y - Math.round(feet.y)) > 0.01) return false;
+  return bot.blockAt(feet.offset(0, -0.5, 0))?.name === 'dirt';
+}
+
+/**
  * Fase "para en el andamio": Benjamín vio que si le dice "para" mientras está arriba de su
  * pilar, la tierra queda puesta. Ahora, aunque lo cancelen, debe bajar y quitarla.
  */
@@ -296,10 +307,7 @@ async function stopOnScaffoldPhase(
   const working = await order(bot, agentName, '@bot tala este árbol', /voy a talar/i, 5_000);
   // Parado sobre su andamio: pies sobre el suelo y a una altura entera (no a mitad de un salto,
   // cuando todavía no alcanza a poner el bloque).
-  const standingHigh = (): boolean => {
-    const y = bot.players[agentName]?.entity?.position.y ?? 0;
-    return y >= ARENA_Y + 2 && Math.abs(y - Math.round(y)) < 0.01;
-  };
+  const standingHigh = (): boolean => onOwnScaffold(bot, agentName, ARENA_Y + 2);
   const elevated = await waitFor(standingHigh, 120_000, 100);
   await sleep(300);
   const notice = waitForAgentChat(bot, agentName, /quito el andamio/i, 10_000);
@@ -350,10 +358,7 @@ async function doubleStopPhase(
   await lookAtTrunk(bot, a.x, a.z);
 
   await order(bot, agentName, '@bot tala este árbol', /voy a talar/i, 5_000);
-  const standingHigh = (): boolean => {
-    const y = bot.players[agentName]?.entity?.position.y ?? 0;
-    return y >= ARENA_Y + 3 && Math.abs(y - Math.round(y)) < 0.01;
-  };
+  const standingHigh = (): boolean => onOwnScaffold(bot, agentName, ARENA_Y + 3);
   const elevated = await waitFor(standingHigh, 120_000, 100);
   await sleep(300);
   const notice = waitForAgentChat(bot, agentName, /quito el andamio/i, 10_000);
