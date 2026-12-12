@@ -2,6 +2,7 @@ import type { Bot } from 'mineflayer';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
 import { z } from 'zod';
+import { spanishName } from '../bot/names.js';
 import { createWorkMovements, isLiquidBlock, SAFE_DROP } from '../bot/pathing.js';
 import { digBlock, gotoGoal, isAbortError, throwIfAborted, wait } from './abort.js';
 import { GoalDigFrom, GoalWithinReach } from './goals.js';
@@ -18,6 +19,8 @@ const MAX_CONSECUTIVE_FAILURES = 4;
  * abeto": sin tijeras las hojas no sueltan nada y el bot habría pelado el bosque entero.
  */
 const MAX_DIGS_WITHOUT_GAIN = 4;
+/** Con `until_item`: máximo de bloques a romper buscando ese ítem (la grava suelta pedernal ~10%). */
+const MAX_UNTIL_DIGS = 64;
 const MAX_TREE_HEIGHT = 32;
 /** Máximo de troncos que consideramos parte de un mismo árbol (los robles oscuros son grandes). */
 const MAX_TREE_BLOCKS = 128;
@@ -300,6 +303,14 @@ const input = z.object({
         'el árbol completo usa count 64, se detiene al terminarlo). Ej: el árbol que mira el ' +
         'jugador, o uno que quedó a medias (usa la posición de un tronco que quedó).',
     ),
+  until_item: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'Opcional: el ítem que cuenta para `count`, cuando no es lo que suelta siempre el bloque. ' +
+        'Ej: picar grava hasta tener 1 pedernal: blocks ["gravel"], until_item "flint", count 1.',
+    ),
 });
 
 export const collectBlockTool: Tool<typeof input> = {
@@ -310,7 +321,8 @@ export const collectBlockTool: Tool<typeof input> = {
     'árboles naturales (nunca de construcciones). Falla con explicación si no hay más bloques, ' +
     'si falta la herramienta adecuada (ej: pico para piedra) o si el inventario está lleno. ' +
     'Con `tree`, tala solo ese árbol, de abajo hacia arriba, hasta terminarlo. Sin `tree` tala ' +
-    'cualquier árbol cercano: para seguir con uno que quedó a medias, pasa `tree`.',
+    'cualquier árbol cercano: para seguir con uno que quedó a medias, pasa `tree`. Con ' +
+    '`until_item`, pica hasta tener `count` de ese ítem ("hasta conseguir un pedernal").',
   input,
   timeoutMs: 5 * 60_000,
   run: collect,
@@ -324,6 +336,14 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
   if (unknown.length > 0)
     return { ok: false, message: `No conozco el bloque: ${unknown.join(', ')}.` };
 
+  // "Hasta tener X": cuenta ese ítem en vez de lo que suelta el bloque (Benjamín pidió "rompe
+  // grava hasta un pedernal" y Claude solo podía decir "junta 10 gravas": siguió de largo).
+  const untilItem = args.until_item ? bot.registry.itemsByName[args.until_item] : undefined;
+  if (args.until_item && !untilItem) {
+    return { ok: false, message: `No conozco el ítem: ${args.until_item}.` };
+  }
+  const goal = untilItem ? spanishName(untilItem.name) : label;
+
   const targets = args.blocks.map((name) => bot.registry.blocksByName[name]!);
   const targetIds = new Set(targets.map((b) => b.id));
   // Lo que sueltan (piedra → adoquín, pasto → tierra). Si no suelta nada, contamos el mismo ítem.
@@ -334,6 +354,8 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       return drops.length > 0 ? drops : sameItem !== undefined ? [sameItem] : [];
     }),
   );
+  // minecraft-data no lista los drops "por suerte" (grava → pedernal): recogerlo igual.
+  if (untilItem) dropIds.add(untilItem.id);
   const countDrops = (): number =>
     bot.inventory.items().reduce((sum, item) => sum + (dropIds.has(item.type) ? item.count : 0), 0);
 
@@ -383,7 +405,18 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
   bot.on('blockUpdate', onBlockUpdate);
 
   const start = countDrops();
-  const gained = (): number => countDrops() - start;
+  /** Todo lo que recogió (para el freno de "rompo y no suelta nada"). */
+  const pickedUp = (): number => countDrops() - start;
+  const goalStart = untilItem ? bot.inventory.count(untilItem.id, null) : 0;
+  /** Lo que cuenta para `count`: lo recogido o, con `until_item`, solo ese ítem. */
+  const gained = (): number =>
+    untilItem ? bot.inventory.count(untilItem.id, null) - goalStart : pickedUp();
+  let broken = 0;
+  /** "Junté 3 de 10 grava" o, con `until_item`, "Conseguí 0 de 1 pedernal (rompí 12 grava)". */
+  const progress = (): string =>
+    untilItem
+      ? `Conseguí ${gained()} de ${args.count} ${goal} (rompí ${broken} ${label})`
+      : `Junté ${gained()} de ${args.count} ${label}`;
   const failed = new Set<string>();
   let consecutiveFailures = 0;
   let digsWithoutGain = 0;
@@ -451,7 +484,7 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       if (bot.inventory.emptySlotCount() === 0) {
         return {
           ok: false,
-          message: `Tengo el inventario lleno. Junté ${gained()} ${label}.`,
+          message: `Tengo el inventario lleno. ${progress()}.`,
           data: { gained: gained() },
         };
       }
@@ -511,7 +544,7 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
         const why = skipped.length > 0 ? ` (${skipped.join('; ')}: no los toqué)` : '';
         return {
           ok: false,
-          message: `Junté ${gained()} de ${args.count} ${label}: no encuentro más cerca${why}.`,
+          message: `${progress()}: no encuentro más cerca${why}.`,
           data: { gained: gained(), skippedBuilt, wet: wetSeen.size, buried: sawBuried },
         };
       }
@@ -564,14 +597,15 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
           `Pico ${fresh.position.toString()} desde ${me.position.toString()} ` +
             `(enSuelo=${String(me.onGround)}, tiempo estimado ${bot.digTime(fresh)} ms)`,
         );
-        const gainedBefore = gained();
+        const pickedBefore = pickedUp();
         await digBlock(bot, fresh, signal);
         const t3 = Date.now();
         await pickUpDrops(ctx, fresh.position, dropIds, isLeavesAt, isSolidAt);
         const t4 = Date.now();
 
         consecutiveFailures = 0;
-        digsWithoutGain = gained() > gainedBefore ? 0 : digsWithoutGain + 1;
+        broken++;
+        digsWithoutGain = pickedUp() > pickedBefore ? 0 : digsWithoutGain + 1;
         if (digsWithoutGain >= MAX_DIGS_WITHOUT_GAIN) {
           return {
             ok: false,
@@ -582,6 +616,14 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
             data: { gained: gained(), brokenWithoutDrops: digsWithoutGain },
           };
         }
+        // "Hasta tener X" depende de la suerte (el pedernal sale ~1 de cada 10 gravas): con tope.
+        if (untilItem && broken >= MAX_UNTIL_DIGS && gained() < args.count) {
+          return {
+            ok: false,
+            message: `${progress()}: me detuve para no seguir rompiendo.`,
+            data: { gained: gained(), broken },
+          };
+        }
         // Lo que queda conectado a este tronco es "el árbol actual". SOLO para troncos: con piedra
         // o grava, "el árbol" era toda la veta y elegía los de más abajo (piedra enterrada, grava
         // del fondo del lago). Lo vio Benjamín en el juego.
@@ -589,7 +631,7 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
         const isLog = isLogName(fresh.name);
         currentTree = isLog ? connectedBlocks(neighbors26(x, y, z), isTargetAt) : new Set();
         log.info(
-          `Llevo ${gained()}/${treeOnly?.size ?? args.count} ${label} (${fresh.name} en ${x},${y},${z}` +
+          `Llevo ${gained()}/${treeOnly?.size ?? args.count} ${goal} (${fresh.name} en ${x},${y},${z}` +
             (isLog ? `; quedan ${currentTree.size} en este árbol)` : ')'),
         );
         log.debug(
@@ -618,9 +660,7 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
           return {
             ok: false,
-            message:
-              `Junté ${gained()} de ${args.count} ${label}: no logro llegar a los que quedan.` +
-              scaffoldHint(),
+            message: `${progress()}: no logro llegar a los que quedan.` + scaffoldHint(),
             data: { gained: gained() },
           };
         }
@@ -631,8 +671,10 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
     const left = treeOnly ? treeLeft() : [];
     return {
       ok: true,
-      message: `Listo: junté ${gained()} ${label}.${treeLeftNote(left)}`,
-      data: { gained: gained(), total: countDrops(), treeLeft: left.length },
+      message: untilItem
+        ? `Listo: conseguí ${gained()} ${goal} (rompí ${broken} ${label}).`
+        : `Listo: junté ${gained()} ${label}.${treeLeftNote(left)}`,
+      data: { gained: gained(), total: countDrops(), treeLeft: left.length, broken },
     };
   } finally {
     // Termine como termine, también si lo cancelan ("para", "sígueme"): bajar del andamio y no

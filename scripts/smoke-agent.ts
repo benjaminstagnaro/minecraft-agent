@@ -11,6 +11,7 @@
  *   6. "constrúyeme una casa estilo Miami"       → dice con honestidad que aún no puede.
  *   7. "rompe hojas de abeto"                     → sin tijeras no sueltan nada: se detiene solo.
  *   8. "junta todos los troncos que puedas" y luego "para" → se detiene.
+ *   9. "rompe grava hasta que consigas un pedernal" → para al conseguirlo (no N gravas fijas).
  * Varios casos salen de lo que encontró Benjamín probando en el juego.
  *
  * Requisitos: servidor encendido, agente conectado CON API key (npm run dev).
@@ -137,21 +138,32 @@ async function main(): Promise<void> {
     );
 
     // 3. Memoria corta: con tierra, "los que te faltaron" (sin decir cuáles ni mirar nada).
-    await rconCommand(rcon, `give ${agent} dirt 8`);
-    await bot.lookAt(new Vec3(ox + 0.5, y + 1, oz + 9.5), true); // mira el suelo, a otro lado
-    said = await ask(
-      bot,
-      agent,
-      '@bot ya te di tierra, intenta alcanzar los troncos que te faltaron',
-      150_000,
-      6_000,
-    );
-    leftA = await left(a);
-    record(
-      'Recuerda la conversación ("los que te faltaron") y termina el árbol',
-      leftA === 0,
-      `quedan ${leftA}/${logsA} en el abeto alto; dijo: ${said.join(' | ')}`,
-    );
+    // Solo tiene sentido si el paso 2 dejó el árbol a medias: a veces el bot saca tierra del
+    // piso él solo y lo termina. Entonces "los que te faltaron" no se refiere a nada, Claude lo
+    // tomaba como "junta más" y talaba los otros árboles (y fallaban los pasos 4 y 8).
+    if (leftA === 0) {
+      record(
+        'Recuerda la conversación ("los que te faltaron") y termina el árbol',
+        true,
+        'no aplica: en el paso 2 ya taló el árbol completo (consiguió tierra solo)',
+      );
+    } else {
+      await rconCommand(rcon, `give ${agent} dirt 8`);
+      await bot.lookAt(new Vec3(ox + 0.5, y + 1, oz + 9.5), true); // mira el suelo, a otro lado
+      said = await ask(
+        bot,
+        agent,
+        '@bot ya te di tierra, intenta alcanzar los troncos que te faltaron',
+        150_000,
+        6_000,
+      );
+      leftA = await left(a);
+      record(
+        'Recuerda la conversación ("los que te faltaron") y termina el árbol',
+        leftA === 0,
+        `quedan ${leftA}/${logsA} en el abeto alto; dijo: ${said.join(' | ')}`,
+      );
+    }
 
     // 4. Desde cero: el comando fijo "hazme un pico" falla y Claude toma el pedido.
     await rconCommand(rcon, `clear ${agent}`);
@@ -217,6 +229,25 @@ async function main(): Promise<void> {
       '"para" detiene una tarea de Claude',
       stopReply !== null && moved < 0.5,
       `respondió "${stopReply ?? 'nada'}"; después se movió ${moved.toFixed(2)} bloques`,
+    );
+
+    // 9. "Hasta conseguir X" (Benjamín: "rompe grava hasta que encuentres un pedernal"; antes
+    // Claude pedía "10 gravas" y seguía de largo). Parche de 70 gravas en dos capas.
+    await rconExpect(
+      rcon,
+      `fill ${ox + 2} ${y + 1} ${oz + 5} ${ox + 8} ${y + 2} ${oz + 9} gravel`,
+      FILLED,
+    );
+    await rconCommand(rcon, `clear ${agent}`);
+    await rconCommand(rcon, `tp ${agent} ${ox + 0.5} ${y + 1} ${oz + 4.5}`);
+    await sleep(1500);
+    said = await ask(bot, agent, '@bot rompe grava hasta que consigas un pedernal', 240_000, 6_000);
+    const flint = await countItems(rcon, agent, 'minecraft:flint');
+    const gravel = await countItems(rcon, agent, 'minecraft:gravel');
+    record(
+      '"Hasta conseguir un pedernal": se detiene al tenerlo',
+      flint === 1 && gravel < 64,
+      `pedernales: ${flint}; grava recogida: ${gravel} (de 70); dijo: ${said.join(' | ')}`,
     );
   } finally {
     bot.chat('@bot para');

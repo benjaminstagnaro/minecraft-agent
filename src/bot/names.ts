@@ -159,6 +159,7 @@ const SPANISH_NAMES: Record<string, string> = {
   dirt: 'tierra',
   sand: 'arena',
   gravel: 'grava',
+  flint: 'pedernal',
   stone: 'piedra',
   glass: 'vidrio',
   torch: 'antorchas',
