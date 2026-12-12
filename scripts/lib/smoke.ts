@@ -30,8 +30,12 @@ export function record(name: string, ok: boolean, detail: string): void {
   console.log(`${ok ? '✔' : '✖'} ${name}: ${detail}`);
 }
 
+let finished = false;
+
 /** Imprime el resumen y termina el proceso con código 0 (todo OK) o 1. */
 export function finish(): void {
+  if (finished) return;
+  finished = true;
   const failed = results.filter((r) => !r.ok).length;
   console.log(
     `\n${failed === 0 ? 'PRUEBA OK' : 'PRUEBA FALLIDA'}: ${results.length - failed}/${results.length} chequeos`,
@@ -183,6 +187,18 @@ export async function connectTester(config: AppConfig): Promise<Bot> {
   });
   // El probador se mueve con la misma configuración que el agente (no rompe nada, esquiva bayas).
   bot.pathfinder.setMovements(createMovements(bot));
+  // Si el probador se desconecta a mitad de la prueba, Node se queda sin nada pendiente y termina
+  // SIN imprimir el resumen (pasó: la prueba "se cortaba" sin error). Que quede a la vista.
+  bot.on('kicked', (reason) =>
+    console.log(`✖ El probador fue expulsado: ${JSON.stringify(reason)}`),
+  );
+  bot.on('error', (error) => console.log(`✖ Error de conexión del probador: ${String(error)}`));
+  bot.on('end', (reason) => {
+    if (!finished) {
+      record('Prueba', false, `el probador se desconectó a mitad de la prueba (${reason})`);
+      finish();
+    }
+  });
 
   if (!bot.players[config.bot.name]) {
     bot.quit();

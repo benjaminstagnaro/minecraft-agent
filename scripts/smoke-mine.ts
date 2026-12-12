@@ -14,6 +14,8 @@
  *      se moja ni pierde vida.
  *   C. Lo tira al fondo de un pozo de 6 bloques de agua, sin ninguna tarea → sale a respirar
  *      solo (reflejo anti-ahogo) y no pierde vida.
+ *   D. Terreno plano con la piedra solo bajo tierra (nada a la vista) → "junta 3 piedra" cava
+ *      una escalera, junta los adoquines y vuelve a subir sin lastimarse.
  * Al terminar borra la arena y los ítems sueltos.
  *
  * Requisitos: servidor encendido y agente conectado. Mejor con la IA apagada (si un comando
@@ -247,6 +249,54 @@ async function main(): Promise<void> {
       breath.start !== undefined && breath.min >= breath.start && minAir > 0 && eyes > y - 1,
       `vida al inicio ${breath.start ?? '?'}, mínima ${breath.min}; aire mínimo ${minAir}/300; ` +
         `ojos a ${(eyes - (y + 1)).toFixed(1)} sobre la superficie del agua`,
+    );
+
+    // ── D. Piedra solo bajo tierra: cava una escalera, como un jugador ─────────
+    // Benjamín: "casi siempre el jugador pica bajo tierra para pillarla". Terreno plano: pasto,
+    // 3 capas de tierra y 3 de piedra (toda encerrada, nada a la vista), sobre el pozo de C.
+    await rconCommand(rcon, `tp ${agentName} ${ox + 0.5} ${y + 1} ${oz - 5.5}`);
+    await rconExpect(
+      rcon,
+      `fill ${box([ox - 11, y - 6, oz - 11, ox + 11, y - 1, oz - 1])} dirt`,
+      FILLED,
+    );
+    await rconExpect(
+      rcon,
+      `fill ${box([ox - 10, y - 5, oz - 10, ox + 10, y - 3, oz - 2])} stone`,
+      FILLED,
+    );
+    await rconExpect(
+      rcon,
+      `fill ${box([ox - 11, y, oz - 11, ox + 11, y, oz - 1])} grass_block`,
+      /./,
+    );
+    await rconCommand(rcon, `fill ${box([ox + 6, y + 1, oz - 4, ox + 7, y + 2, oz - 3])} air`); // la roca
+    await rconCommand(rcon, `clear ${agentName}`);
+    await rconCommand(rcon, `give ${agentName} wooden_pickaxe`);
+    await sleep(2500);
+    const digHealth = new HealthWatch(rcon, agentName);
+    await digHealth.begin();
+    started = Date.now();
+    const stairsReply = await order(bot, agentName, '@bot junta 3 piedra', 180_000);
+    seconds = ((Date.now() - started) / 1000).toFixed(0);
+    digHealth.end();
+    const dug = await countItems(rcon, agentName, 'minecraft:cobblestone');
+    const feetAfter = bot.players[agentName]?.entity?.position;
+    record(
+      'Piedra bajo tierra: cava una escalera y la junta',
+      stairsReply !== null &&
+        /^listo/i.test(stairsReply) &&
+        /escalera/i.test(stairsReply) &&
+        dug >= 3,
+      `respondió "${stairsReply ?? 'nada'}" en ${seconds} s; tiene ${dug} adoquines`,
+    );
+    record(
+      'Vuelve a subir por la escalera, sin lastimarse',
+      (feetAfter?.y ?? 0) >= y + 1 - 0.01 &&
+        digHealth.start !== undefined &&
+        digHealth.min >= digHealth.start,
+      `pies en y=${feetAfter?.y.toFixed(2) ?? '?'} (superficie: ${y + 1}); vida al inicio ` +
+        `${digHealth.start ?? '?'}, mínima ${digHealth.min}`,
     );
   } finally {
     bot.chat('@bot para');

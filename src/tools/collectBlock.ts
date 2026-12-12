@@ -6,6 +6,7 @@ import { spanishName } from '../bot/names.js';
 import { createWorkMovements, isLiquidBlock, SAFE_DROP } from '../bot/pathing.js';
 import { digBlock, gotoGoal, isAbortError, throwIfAborted, wait } from './abort.js';
 import { GoalDigFrom, GoalWithinReach } from './goals.js';
+import { digStairsDown, isFoundUnderground } from './stairs.js';
 import type { Tool, ToolContext, ToolResult } from './types.js';
 
 const { goals } = pathfinderPkg;
@@ -19,6 +20,8 @@ const MAX_CONSECUTIVE_FAILURES = 4;
  * abeto": sin tijeras las hojas no sueltan nada y el bot habría pelado el bosque entero.
  */
 const MAX_DIGS_WITHOUT_GAIN = 4;
+/** Escalones máximos al cavar hacia abajo buscando piedra o minerales. */
+const MAX_STAIR_STEPS = 20;
 /** Con `until_item`: máximo de bloques a romper buscando ese ítem (la grava suelta pedernal ~10%). */
 const MAX_UNTIL_DIGS = 64;
 const MAX_TREE_HEIGHT = 32;
@@ -322,7 +325,9 @@ export const collectBlockTool: Tool<typeof input> = {
     'si falta la herramienta adecuada (ej: pico para piedra) o si el inventario está lleno. ' +
     'Con `tree`, tala solo ese árbol, de abajo hacia arriba, hasta terminarlo. Sin `tree` tala ' +
     'cualquier árbol cercano: para seguir con uno que quedó a medias, pasa `tree`. Con ' +
-    '`until_item`, pica hasta tener `count` de ese ítem ("hasta conseguir un pedernal").',
+    '`until_item`, pica hasta tener `count` de ese ítem ("hasta conseguir un pedernal"). Para ' +
+    'piedra y minerales: si no hay a la vista (o no llega), cava solo una escalera hacia abajo ' +
+    'hasta encontrarlos y vuelve a subir; no hace falta juntar tierra ni planificar eso.',
   input,
   timeoutMs: 5 * 60_000,
   run: collect,
@@ -422,10 +427,61 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
   let digsWithoutGain = 0;
   // Sin tierra ni adoquines no puede armar un andamio para llegar a la punta de un árbol alto.
   const scaffoldHint = (): string =>
+    !targets.some((b) => isLogName(b.name)) ||
     workMovements.scafoldingBlocks.some((id) => bot.inventory.count(id, null) > 0)
       ? ''
       : ' Para subir necesito tierra o adoquines en el inventario (no tengo).';
   let checkedHarvest = false;
+
+  // Escalera hacia abajo (piedra, minerales): casi nunca están a la vista. Se intenta una vez por
+  // tarea, si no hay ninguno a la vista o no logra llegar a los que ve (ej: piedra de una cueva).
+  const targetNames = new Set(targets.map((b) => b.name));
+  const canDigStairs = !args.tree && targets.every((b) => isFoundUnderground(b.name));
+  let stairsTried = false;
+  const lacksTool = (): boolean =>
+    targets.every((b) => {
+      const tools = b.harvestTools;
+      return (
+        tools !== undefined &&
+        !Object.keys(tools).some((id) => bot.inventory.count(Number(id), null) > 0)
+      );
+    });
+  const tryStairs = async (): Promise<ToolResult | undefined> => {
+    if (!canDigStairs || stairsTried) return undefined;
+    stairsTried = true;
+    if (lacksTool()) {
+      return {
+        ok: false,
+        message: `Para juntar ${label} necesito una herramienta adecuada (ej: un pico) y no tengo.`,
+        data: { needsTool: true },
+      };
+    }
+    const stairs = await digStairsDown(ctx, {
+      isTarget: (name) => targetNames.has(name),
+      done: () => gained() >= args.count,
+      maxSteps: MAX_STAIR_STEPS,
+    });
+    const note =
+      stairs.steps > 0
+        ? ` (cavé una escalera de ${stairs.steps} escalones` +
+          `${stairs.returned ? ' y volví a subir' : ', pero no pude volver a subir'})`
+        : '';
+    if (gained() >= args.count) {
+      return {
+        ok: true,
+        message: untilItem
+          ? `Listo: conseguí ${gained()} ${goal}${note}.`
+          : `Listo: junté ${gained()} ${label}${note}.`,
+        data: { gained: gained(), stairs: stairs.steps },
+      };
+    }
+    return {
+      ok: false,
+      message: `${progress()}${note}: ${stairs.stop ?? 'no encontré más'}.`,
+      data: { gained: gained(), stairs: stairs.steps },
+    };
+  };
+
   // Troncos que quedan del árbol que está talando: se terminan antes de pasar a otro, para no
   // dejar árboles a medias con troncos flotando (lo reportó Benjamín probando en el juego).
   let currentTree = new Set<string>();
@@ -533,6 +589,9 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
         };
       }
       if (!target) {
+        // Ninguno a la vista: si es piedra o un mineral, bajar a buscarlo con una escalera.
+        const viaStairs = await tryStairs();
+        if (viaStairs) return viaStairs;
         // Por qué no hay más: así Claude (o el jugador) sabe qué hacer.
         const skipped = [
           skippedBuilt > 0 ? `vi ${skippedBuilt} que parecen de una construcción` : '',
@@ -658,6 +717,9 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
           error,
         );
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+          // Los ve pero no llega (ej: piedra en una cueva o en lo alto de un cerro): escalera.
+          const viaStairs = await tryStairs();
+          if (viaStairs) return viaStairs;
           return {
             ok: false,
             message: `${progress()}: no logro llegar a los que quedan.` + scaffoldHint(),
