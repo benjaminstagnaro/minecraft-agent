@@ -1,5 +1,7 @@
 import { collectBlockTool } from './collectBlock.js';
 import { craftItemTool } from './craftItem.js';
+import { equipItemTool } from './equipItem.js';
+import { giveItemTool } from './giveItem.js';
 import { placeBlockTool } from './placeBlock.js';
 import { getStatusTool } from './getStatus.js';
 import { goToTool } from './goTo.js';
@@ -17,4 +19,6 @@ export const TOOLS = [
   craftItemTool,
   placeBlockTool,
   goToTool,
+  giveItemTool,
+  equipItemTool,
 ] as const satisfies readonly Tool[];

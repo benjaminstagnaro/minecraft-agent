@@ -12,6 +12,8 @@
  *   7. "rompe hojas de abeto"                     → sin tijeras no sueltan nada: se detiene solo.
  *   8. "junta todos los troncos que puedas" y luego "para" → se detiene.
  *   9. "rompe grava hasta que consigas un pedernal" → para al conseguirlo (no N gravas fijas).
+ *  10. "pásame el pico de piedra" → camina hasta el probador y se lo tira (lo recoge).
+ *  11. "ponte la espada de madera en la mano" → se la pone (el probador la ve).
  * Varios casos salen de lo que encontró Benjamín probando en el juego.
  *
  * Requisitos: servidor encendido, agente conectado CON API key (npm run dev).
@@ -167,12 +169,16 @@ async function main(): Promise<void> {
 
     // 4. Desde cero: el comando fijo "hazme un pico" falla y Claude toma el pedido.
     await rconCommand(rcon, `clear ${agent}`);
+    await rconCommand(rcon, `clear ${TESTER_NAME}`);
     said = await ask(bot, agent, '@bot hazme un pico de madera', 200_000, 6_000);
-    const pickaxes = await countItems(rcon, agent, 'wooden_pickaxe');
+    // Desde que sabe entregar, a veces se lo pasa al jugador ("hazme" = para mí): también vale.
+    const pickaxes =
+      (await countItems(rcon, agent, 'wooden_pickaxe')) +
+      (await countItems(rcon, TESTER_NAME, 'wooden_pickaxe'));
     record(
       'Pico de madera sin nada en el inventario (tala y fabrica solo)',
       pickaxes >= 1,
-      `picos: ${pickaxes}; dijo: ${said.join(' | ')}`,
+      `picos (del bot o del jugador): ${pickaxes}; dijo: ${said.join(' | ')}`,
     );
 
     // 5. "¿Qué hay cerca mío?": alrededor del jugador, y nombra lo puesto por jugadores.
@@ -246,8 +252,30 @@ async function main(): Promise<void> {
     const gravel = await countItems(rcon, agent, 'minecraft:gravel');
     record(
       '"Hasta conseguir un pedernal": se detiene al tenerlo',
-      flint === 1 && gravel < 64,
+      // Puede recoger 2 de una vez (uno que había quedado en el suelo): lo que importa es que
+      // paró apenas lo tuvo, sin picar todo el parche.
+      flint >= 1 && gravel < 64,
       `pedernales: ${flint}; grava recogida: ${gravel} (de 70); dijo: ${said.join(' | ')}`,
+    );
+
+    // 10 y 11. Entregar y mostrar (Benjamín: "entrégame el pico" y "póntelo en la mano para
+    // verlo"; el bot no tenía cómo).
+    await rconCommand(rcon, `clear ${TESTER_NAME}`);
+    await rconCommand(rcon, `give ${agent} stone_pickaxe`);
+    await rconCommand(rcon, `give ${agent} wooden_sword`);
+    said = await ask(bot, agent, '@bot pásame el pico de piedra', 90_000, 5_000);
+    const received = await countItems(rcon, TESTER_NAME, 'minecraft:stone_pickaxe');
+    record(
+      'Entrega un ítem al jugador ("pásame el pico")',
+      received === 1,
+      `el probador tiene ${received} pico(s) de piedra; dijo: ${said.join(' | ')}`,
+    );
+    said = await ask(bot, agent, '@bot ponte la espada de madera en la mano', 60_000, 4_000);
+    const held = bot.players[agent]?.entity?.heldItem?.name ?? 'nada';
+    record(
+      'Se pone un ítem en la mano ("ponte la espada")',
+      held === 'wooden_sword',
+      `en la mano tiene: ${held}; dijo: ${said.join(' | ')}`,
     );
   } finally {
     bot.chat('@bot para');

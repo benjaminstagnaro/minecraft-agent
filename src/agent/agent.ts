@@ -15,7 +15,7 @@ import { MOVEMENT_TOOLS, toClaudeTool } from './tools.js';
 const log = createLogger('ia');
 
 /** Acciones que mueven al bot: antes de hacerlas deja de seguir al jugador. */
-const ACTIONS = new Set(['collect_block', 'craft_item', 'place_block', 'go_to']);
+const ACTIONS = new Set(['collect_block', 'craft_item', 'place_block', 'go_to', 'give_item']);
 const COME_TIMEOUT_MS = 60_000;
 /** Si llega a esta distancia del jugador, "ven" cuenta como logrado. */
 const ARRIVED_DISTANCE = 4;

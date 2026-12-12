@@ -171,6 +171,14 @@ const SPANISH_NAMES: Record<string, string> = {
   wooden_axe: 'hacha de madera',
   stone_axe: 'hacha de piedra',
   wooden_shovel: 'pala de madera',
+  stone_shovel: 'pala de piedra',
+  wooden_sword: 'espada de madera',
+  stone_sword: 'espada de piedra',
+  iron_pickaxe: 'pico de hierro',
+  iron_axe: 'hacha de hierro',
+  iron_shovel: 'pala de hierro',
+  iron_sword: 'espada de hierro',
+  shears: 'tijeras',
 };
 
 /** Nombre en español si lo conocemos ("oak_planks" → "tablones de roble"), o `undefined`. */
