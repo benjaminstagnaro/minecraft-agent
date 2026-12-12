@@ -2,10 +2,17 @@ import { Vec3 } from 'vec3';
 import { describe, expect, it } from 'vitest';
 import { ALL_LOGS, resolveBlockGroup } from '../src/bot/names.js';
 import {
+  DEEP_WATER_PENALTY,
+  isLiquidBlock,
+  WATER_PENALTY,
+  waterPenalty,
+} from '../src/bot/pathing.js';
+import {
   cellsUnderFeet,
   isLogName,
   connectedBlocks,
   digHazard,
+  exposure,
   isNaturalLog,
   neighbors26,
   pickNextTarget,
@@ -95,6 +102,63 @@ describe('isNaturalLog: no talar construcciones', () => {
     expect(isLogName('birch_log')).toBe(true);
     expect(isLogName('stripped_oak_log')).toBe(false);
     expect(isLogName('oak_planks')).toBe(false);
+  });
+});
+
+describe('exposure: picar como un jugador (a la vista y sin agua al lado)', () => {
+  /** Mundo de mentira por nombres: lo que no está en el mapa es piedra. */
+  const at = (cells: Record<string, string>) => {
+    const name = (x: number, y: number, z: number): string => cells[`${x},${y},${z}`] ?? 'stone';
+    return {
+      isOpen: (x: number, y: number, z: number) => name(x, y, z) === 'air',
+      isLiquid: (x: number, y: number, z: number) =>
+        isLiquidBlock({ name: name(x, y, z), properties: {} }),
+    };
+  };
+
+  it('enterrado (rodeado de bloques): no se pica, lo que suelta quedaría atrapado', () => {
+    const { isOpen, isLiquid } = at({});
+    expect(exposure(0, 60, 0, isOpen, isLiquid)).toBe('buried');
+  });
+
+  it('con una cara al aire: se puede picar', () => {
+    const { isOpen, isLiquid } = at({ '0,61,0': 'air' });
+    expect(exposure(0, 60, 0, isOpen, isLiquid)).toBe('exposed');
+  });
+
+  it('grava del fondo de un lago (agua encima): nunca, aunque tenga aire al lado', () => {
+    const { isOpen, isLiquid } = at({ '0,61,0': 'water', '1,60,0': 'air' });
+    expect(exposure(0, 60, 0, isOpen, isLiquid)).toBe('wet');
+  });
+
+  it('lava o algas al lado también cuentan como líquido', () => {
+    const lava = at({ '0,60,1': 'lava' });
+    expect(exposure(0, 60, 0, lava.isOpen, lava.isLiquid)).toBe('wet');
+    const algae = at({ '-1,60,0': 'seagrass' });
+    expect(exposure(0, 60, 0, algae.isOpen, algae.isLiquid)).toBe('wet');
+  });
+
+  it('un bloque inundado (waterlogged) es líquido', () => {
+    expect(isLiquidBlock({ name: 'oak_stairs', properties: { waterlogged: true } })).toBe(true);
+    expect(isLiquidBlock({ name: 'oak_stairs', properties: { waterlogged: false } })).toBe(false);
+  });
+});
+
+describe('waterPenalty: al trabajar, rodear el agua en vez de cruzarla', () => {
+  // Estanque de mentira: agua en y=60 y 61 en la columna (0, 0); en (1, 0) solo en y=60.
+  const water = new Set(['0,60,0', '0,61,0', '1,60,0']);
+  const isLiquidAt = (x: number, y: number, z: number) => water.has(`${x},${y},${z}`);
+
+  it('tierra firme: sin recargo', () => {
+    expect(waterPenalty({ x: 5, y: 60, z: 5 }, isLiquidAt)).toBe(0);
+  });
+
+  it('agua bajita (la cabeza afuera): recargo', () => {
+    expect(waterPenalty({ x: 1, y: 60, z: 0 }, isLiquidAt)).toBe(WATER_PENALTY);
+  });
+
+  it('agua profunda (la cabeza sumergida): recargo mayor', () => {
+    expect(waterPenalty({ x: 0, y: 60, z: 0 }, isLiquidAt)).toBe(DEEP_WATER_PENALTY);
   });
 });
 

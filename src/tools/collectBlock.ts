@@ -2,7 +2,7 @@ import type { Bot } from 'mineflayer';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
 import { z } from 'zod';
-import { createWorkMovements, SAFE_DROP } from '../bot/pathing.js';
+import { createWorkMovements, isLiquidBlock, SAFE_DROP } from '../bot/pathing.js';
 import { digBlock, gotoGoal, isAbortError, throwIfAborted, wait } from './abort.js';
 import { GoalDigFrom, GoalWithinReach } from './goals.js';
 import type { Tool, ToolContext, ToolResult } from './types.js';
@@ -50,6 +50,28 @@ const FACES_6 = [
   [0, 0, 1],
   [0, 0, -1],
 ] as const;
+
+type At = (x: number, y: number, z: number) => boolean;
+
+/** Cómo está un bloque para picarlo: a la vista, enterrado, o con agua/lava al lado. */
+export type Exposure = 'exposed' | 'buried' | 'wet';
+
+/**
+ * ¿Se puede picar como lo haría un jugador? (salvo troncos, que tienen su propia lógica)
+ *  - Necesita al menos una cara al aire. El servidor deja picar un bloque enterrado con solo
+ *    estar cerca, pero lo que suelta queda atrapado en el hueco (pasó con piedra bajo la
+ *    tierra: Benjamín tuvo que desenterrar los adoquines).
+ *  - Nada de agua ni lava al lado: al abrir el hueco se inunda, y el bot termina bajo el agua
+ *    (pasó picando grava en un lago: casi se ahoga).
+ */
+export function exposure(x: number, y: number, z: number, isOpen: At, isLiquid: At): Exposure {
+  let open = false;
+  for (const [dx, dy, dz] of FACES_6) {
+    if (isLiquid(x + dx, y + dy, z + dz)) return 'wet';
+    if (isOpen(x + dx, y + dy, z + dz)) open = true;
+  }
+  return open ? 'exposed' : 'buried';
+}
 
 /**
  * ¿Es peligroso picar `target` desde donde está el bot (`feet` = posición exacta de sus pies)?
@@ -383,6 +405,24 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
     const block = bot.blockAt(new Vec3(x, y, z));
     return block !== null && targetIds.has(block.type);
   };
+  const isLiquidAt = (x: number, y: number, z: number): boolean => isLiquidBlock(lookup(x, y, z));
+  const isOpenAt = (x: number, y: number, z: number): boolean => {
+    const block = bot.blockAt(new Vec3(x, y, z));
+    return block !== null && block.boundingBox === 'empty' && !isLiquidAt(x, y, z);
+  };
+  // Salvo troncos (tienen su propia lógica de árbol), solo bloques a la vista y sin agua ni lava
+  // al lado (ver `exposure`). Se filtra DURANTE la búsqueda: con la piedra, los 128 más cercanos
+  // suelen estar todos enterrados. Se anota lo descartado para explicarlo si no queda nada.
+  const wetSeen = new Set<string>();
+  let sawBuried = false;
+  const canReach = (block: Block): boolean => {
+    if (isLogName(block.name)) return true;
+    const { x, y, z } = block.position;
+    const state = exposure(x, y, z, isOpenAt, isLiquidAt);
+    if (state === 'wet') wetSeen.add(key(x, y, z));
+    if (state === 'buried') sawBuried = true;
+    return state === 'exposed';
+  };
 
   // Modo "tala este árbol": solo los troncos conectados al indicado.
   let treeOnly: Set<string> | undefined;
@@ -419,7 +459,12 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       // Candidatos: los más cercanos que no hayan fallado y que no sean de construcciones.
       const positions = treeOnly
         ? treeLeft()
-        : bot.findBlocks({ matching: [...targetIds], maxDistance: SEARCH_RADIUS, count: 128 });
+        : bot.findBlocks({
+            matching: [...targetIds],
+            maxDistance: SEARCH_RADIUS,
+            count: 128,
+            useExtraInfo: canReach,
+          });
       let skippedBuilt = 0;
       const candidates: Block[] = [];
       for (const pos of positions) {
@@ -455,14 +500,19 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
         };
       }
       if (!target) {
-        const built =
-          skippedBuilt > 0
-            ? ` (vi ${skippedBuilt} que parecen de una construcción y no los toqué)`
-            : '';
+        // Por qué no hay más: así Claude (o el jugador) sabe qué hacer.
+        const skipped = [
+          skippedBuilt > 0 ? `vi ${skippedBuilt} que parecen de una construcción` : '',
+          wetSeen.size > 0
+            ? `hay ${wetSeen.size} bajo el agua o junto a agua o lava (me podría ahogar)`
+            : '',
+          sawBuried ? 'otros están enterrados y no se ven' : '',
+        ].filter(Boolean);
+        const why = skipped.length > 0 ? ` (${skipped.join('; ')}: no los toqué)` : '';
         return {
           ok: false,
-          message: `Junté ${gained()} de ${args.count} ${label}: no encuentro más cerca${built}.`,
-          data: { gained: gained(), skippedBuilt },
+          message: `Junté ${gained()} de ${args.count} ${label}: no encuentro más cerca${why}.`,
+          data: { gained: gained(), skippedBuilt, wet: wetSeen.size, buried: sawBuried },
         };
       }
 
@@ -498,6 +548,11 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
           hazard = digHazard(fresh.position, bot.entity.position, nameAt, isSolidAt);
         }
         if (hazard) throw new Error(`no lo pico por seguridad: ${hazard.message}`);
+        // El agua pudo correr hasta aquí desde la búsqueda (ej: al picar el bloque de al lado).
+        const { x: fx, y: fy, z: fz } = fresh.position;
+        if (!isLogName(fresh.name) && exposure(fx, fy, fz, isOpenAt, isLiquidAt) === 'wet') {
+          throw new Error('no lo pico por seguridad: tiene agua o lava al lado');
+        }
 
         const tool = bot.pathfinder.bestHarvestTool(fresh);
         if (tool) await bot.equip(tool, 'hand');
@@ -527,19 +582,24 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
             data: { gained: gained(), brokenWithoutDrops: digsWithoutGain },
           };
         }
-        // Lo que queda conectado a este tronco es "el árbol actual".
+        // Lo que queda conectado a este tronco es "el árbol actual". SOLO para troncos: con piedra
+        // o grava, "el árbol" era toda la veta y elegía los de más abajo (piedra enterrada, grava
+        // del fondo del lago). Lo vio Benjamín en el juego.
         const { x, y, z } = fresh.position;
-        currentTree = connectedBlocks(neighbors26(x, y, z), isTargetAt);
+        const isLog = isLogName(fresh.name);
+        currentTree = isLog ? connectedBlocks(neighbors26(x, y, z), isTargetAt) : new Set();
         log.info(
-          `Llevo ${gained()}/${treeOnly?.size ?? args.count} ${label} (${fresh.name} en ${x},${y},${z}; ` +
-            `quedan ${currentTree.size} en este árbol)`,
+          `Llevo ${gained()}/${treeOnly?.size ?? args.count} ${label} (${fresh.name} en ${x},${y},${z}` +
+            (isLog ? `; quedan ${currentTree.size} en este árbol)` : ')'),
         );
         log.debug(
           `Tiempos: caminar ${t1 - t0} ms, revisar ${t2 - t1} ms, picar ${t3 - t2} ms, ` +
             `recoger ${t4 - t3} ms`,
         );
         // Árbol terminado: bajar del andamio antes de seguir (no dejar pilares ni quedar arriba).
-        if (currentTree.size === 0) await climbDown(ctx, isOwn, isLeavesAt, isSolidAt, placedByMe);
+        if (isLog && currentTree.size === 0) {
+          await climbDown(ctx, isOwn, isLeavesAt, isSolidAt, placedByMe);
+        }
       } catch (error) {
         if (isAbortError(error)) throw error;
         failed.add(target.position.toString());
@@ -588,8 +648,6 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
     if (previousMovements) bot.pathfinder.setMovements(previousMovements);
   }
 }
-
-type At = (x: number, y: number, z: number) => boolean;
 
 /**
  * Espera a que el pathfinder termine lo que está haciendo y el bot pise suelo. Ojo:
