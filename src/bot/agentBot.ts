@@ -20,6 +20,7 @@ import {
 } from './commands.js';
 import { MovementController } from './movement.js';
 import { resolveBlockGroup, resolveItemGroup, spanishName } from './names.js';
+import { installDrowningReflex } from './reflexes.js';
 import { isHardcoreLogin } from './safety.js';
 
 const { pathfinder } = pathfinderPkg;
@@ -89,6 +90,7 @@ export function createAgentBot(config: AppConfig): AgentBot {
     if (safetyStop) return;
     movement = new MovementController(bot, createLogger('movimiento'), say);
     runner = new ActionRunner(bot, say);
+    installDrowningReflex(bot, createLogger('reflejos'));
     if (config.ai) {
       agent = new Agent({
         bot,

@@ -12,6 +12,8 @@
  *   B. Un estanque con grava en el fondo (bajo 3 bloques de agua) al lado del agente, y grava
  *      seca más lejos. "junta 3 grava" → usa la seca; el estanque queda intacto y el agente no
  *      se moja ni pierde vida.
+ *   C. Lo tira al fondo de un pozo de 6 bloques de agua, sin ninguna tarea → sale a respirar
+ *      solo (reflejo anti-ahogo) y no pierde vida.
  * Al terminar borra la arena y los ítems sueltos.
  *
  * Requisitos: servidor encendido y agente conectado. Mejor con la IA apagada (si un comando
@@ -61,6 +63,8 @@ interface Arena {
   oz: number;
   buriedStone: Box;
   poolGravel: Box;
+  /** Fondo del pozo profundo (fase C). */
+  wellBottom: { x: number; y: number; z: number };
 }
 
 async function buildArena(rcon: RconOptions, ox: number, oz: number): Promise<Arena> {
@@ -108,7 +112,22 @@ async function buildArena(rcon: RconOptions, ox: number, oz: number): Promise<Ar
     FILLED,
   );
 
-  return { ox, oz, buriedStone, poolGravel };
+  // C. Pozo de 6 bloques de agua (para el reflejo anti-ahogo).
+  await rconExpect(
+    rcon,
+    `fill ${box([ox + 3, y - 6, oz - 11, ox + 9, y - 1, oz - 5])} dirt`,
+    FILLED,
+  );
+  await rconExpect(rcon, `fill ${box([ox + 4, y - 5, oz - 10, ox + 8, y, oz - 6])} water`, FILLED);
+
+  return { ox, oz, buriedStone, poolGravel, wellBottom: { x: ox + 6.5, y: y - 5, z: oz - 7.5 } };
+}
+
+/** El aire que le queda al agente (300 = lleno; baja bajo el agua y a 0 empieza a ahogarse). */
+async function readAir(rcon: RconOptions, agentName: string): Promise<number | undefined> {
+  const response = await rconCommand(rcon, `data get entity ${agentName} Air`);
+  const match = /(-?\d+)s?\s*$/.exec(response.trim());
+  return match ? Number(match[1]) : undefined;
 }
 
 async function removeArena(rcon: RconOptions, { ox, oz }: Arena): Promise<void> {
@@ -204,6 +223,30 @@ async function main(): Promise<void> {
       'No se moja ni se lastima',
       wet !== 'water' && health.start !== undefined && health.min >= health.start,
       `vida al inicio ${health.start ?? '?'}, mínima ${health.min}; al final pisa: ${wet}`,
+    );
+
+    // ── C. Reflejo anti-ahogo: tirado al fondo de un pozo, sin ninguna tarea ───
+    // Sin el reflejo se queda en el fondo: el aire dura 15 s y después pierde 2 de vida por
+    // segundo (le pasó a Benjamín tras un "para" en un lago).
+    const { wellBottom } = arena;
+    await rconCommand(rcon, `tp ${agentName} ${wellBottom.x} ${wellBottom.y} ${wellBottom.z}`);
+    const breath = new HealthWatch(rcon, agentName);
+    await breath.begin();
+    let minAir = Infinity;
+    const until = Date.now() + 25_000;
+    while (Date.now() < until) {
+      const air = await readAir(rcon, agentName);
+      if (air !== undefined) minAir = Math.min(minAir, air);
+      await sleep(500);
+    }
+    breath.end();
+    const eyes = (bot.players[agentName]?.entity?.position.y ?? -Infinity) + 1.62;
+    record(
+      'Sale a respirar si queda bajo el agua',
+      // Al flotar, los ojos suben y bajan en la superficie: basta con que no siga en el fondo.
+      breath.start !== undefined && breath.min >= breath.start && minAir > 0 && eyes > y - 1,
+      `vida al inicio ${breath.start ?? '?'}, mínima ${breath.min}; aire mínimo ${minAir}/300; ` +
+        `ojos a ${(eyes - (y + 1)).toFixed(1)} sobre la superficie del agua`,
     );
   } finally {
     bot.chat('@bot para');
