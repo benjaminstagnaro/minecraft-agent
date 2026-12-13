@@ -28,3 +28,41 @@ describe('parseConfig', () => {
     expect(() => parseConfig({ MC_PORT: '70000' })).toThrow(/MC_PORT/);
   });
 });
+
+describe('parseConfig: IA', () => {
+  // Valor de mentira: estos tests nunca llaman a la API.
+  const KEY = 'clave-de-mentira';
+  const models = { MODELO_RAPIDO: 'claude-haiku-5-5', MODELO_PLANIFICADOR: 'claude-opus-5-5' };
+
+  it('sin API key la IA queda apagada (el bot funciona con comandos fijos)', () => {
+    expect(parseConfig({}).ai).toBeUndefined();
+    expect(parseConfig({ ANTHROPIC_API_KEY: '  ', ...models }).ai).toBeUndefined();
+  });
+
+  it('con key y modelos: activa, con límite de pasos por defecto', () => {
+    expect(parseConfig({ ANTHROPIC_API_KEY: KEY, ...models }).ai).toEqual({
+      fastModel: 'claude-haiku-5-5',
+      plannerModel: 'claude-opus-5-5',
+      maxSteps: 20,
+    });
+    expect(parseConfig({ ANTHROPIC_API_KEY: KEY, ...models, MAX_STEPS: '5' }).ai?.maxSteps).toBe(5);
+  });
+
+  it('la key nunca se copia a la configuración (no puede salir en un log)', () => {
+    const config = parseConfig({ ANTHROPIC_API_KEY: KEY, ...models });
+    expect(JSON.stringify(config)).not.toContain(KEY);
+  });
+
+  it('con key pero sin modelos: error claro (el modelo va en .env, no en el código)', () => {
+    expect(() => parseConfig({ ANTHROPIC_API_KEY: KEY })).toThrow(/MODELO_RAPIDO/);
+  });
+
+  it('rechaza IDs de modelo mal escritos y límites absurdos', () => {
+    expect(() =>
+      parseConfig({ ANTHROPIC_API_KEY: KEY, ...models, MODELO_RAPIDO: 'haiku' }),
+    ).toThrow(/MODELO_RAPIDO/);
+    expect(() => parseConfig({ ANTHROPIC_API_KEY: KEY, ...models, MAX_STEPS: '500' })).toThrow(
+      /MAX_STEPS/,
+    );
+  });
+});

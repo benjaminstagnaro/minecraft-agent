@@ -14,12 +14,13 @@
  *   5. Un abeto de 9 troncos (la punta no se alcanza desde el suelo) con tierra en el
  *      inventario: lo tala entero sin lastimarse y termina en el suelo.
  *   6. "tala este árbol" mirando un abeto alto: tala ESE (no el más cercano) y lo recoge.
- *   7. "para" estando arriba de su andamio: baja y quita la tierra igual.
+ *   7. "para" estando arriba de su andamio: avisa al tiro, baja y quita la tierra igual.
+ *   8. "para" dos veces mientras baja: se detiene ya (aunque quede arriba).
  * Al terminar borra el bosquecito y los ítems sueltos.
  *
  * Requisitos: servidor encendido (npm run server:start) y agente conectado (npm run dev).
  * Uso: npm run smoke:collect            (todo)
- *      npm run smoke:collect -- --solo-alto   (solo las fases 5 a 7)
+ *      npm run smoke:collect -- --solo-alto   (solo las fases 5 a 8)
  */
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Bot } from 'mineflayer';
@@ -28,9 +29,12 @@ import { loadConfig } from '../src/config.js';
 import { ENV_FILE } from './lib/paths.js';
 import { rconCommand, readRconOptions, type RconOptions } from './lib/rcon.js';
 import {
+  buildSpruceAt,
   connectTester,
+  countItems,
   finish,
   HealthWatch,
+  logsInColumn,
   rconExpect,
   record,
   TESTER_NAME,
@@ -119,13 +123,6 @@ async function removeForest(rcon: RconOptions, { ox, oz }: Arena): Promise<void>
   );
 }
 
-/** Cuántos ítems del tipo/etiqueta tiene un jugador (sin quitárselos: `clear ... 0`). */
-async function countItems(rcon: RconOptions, player: string, item: string): Promise<number> {
-  const response = await rconCommand(rcon, `clear ${player} ${item} 0`);
-  const match = /(\d+)/.exec(response);
-  return match ? Number(match[1]) : 0;
-}
-
 async function intactDecoys(rcon: RconOptions, arena: Arena): Promise<number> {
   let intact = 0;
   for (const { x, y, z } of arena.decoys) {
@@ -136,14 +133,8 @@ async function intactDecoys(rcon: RconOptions, arena: Arena): Promise<number> {
 }
 
 /** Troncos que quedan en la columna de un árbol (el roble normal tiene un tronco recto). */
-async function treeLogs(rcon: RconOptions, x: number, z: number, log = 'oak_log'): Promise<number> {
-  let count = 0;
-  for (let y = ARENA_Y + 1; y <= ARENA_Y + 14; y++) {
-    const response = await rconCommand(rcon, `execute if block ${x} ${y} ${z} minecraft:${log}`);
-    if (/passed|superad|correct/i.test(response)) count++;
-  }
-  return count;
-}
+const treeLogs = (rcon: RconOptions, x: number, z: number, log = 'oak_log'): Promise<number> =>
+  logsInColumn(rcon, x, z, ARENA_Y + 1, ARENA_Y + 14, log);
 
 /** Troncos de cada árbol, contando de a uno (en serie, para no saturar RCON). */
 async function countTrees(rcon: RconOptions, arena: Arena): Promise<number[]> {
@@ -165,36 +156,9 @@ async function order(
   return reply;
 }
 
-/**
- * Abeto fijo con copa de hojas naturales (persistent=false). Con 9 troncos (por defecto) los
- * 3 de arriba no se alcanzan desde el suelo: así fue el árbol en que el bot se cayó en el juego.
- */
-async function buildSpruce(rcon: RconOptions, x: number, z: number, height = 9): Promise<number> {
-  const y = ARENA_Y;
-  const leaves = 'spruce_leaves[persistent=false,distance=1]';
-  // Capas de la copa (altura sobre el piso, radio), alternadas como un abeto real.
-  const h = height;
-  const layers = (
-    [
-      [h - 5, 2],
-      [h - 4, 1],
-      [h - 3, 2],
-      [h - 2, 1],
-      [h - 1, 1],
-      [h, 1],
-    ] as [number, number][]
-  ).filter(([dy]) => dy >= 2);
-  await rconExpect(rcon, `fill ${x} ${y + 1} ${z} ${x} ${y + h} ${z} spruce_log`, FILLED);
-  for (const [dy, r] of layers) {
-    await rconExpect(
-      rcon,
-      `fill ${x - r} ${y + dy} ${z - r} ${x + r} ${y + dy} ${z + r} ${leaves} replace air`,
-      FILLED,
-    );
-  }
-  await rconExpect(rcon, `setblock ${x} ${y + h + 1} ${z} ${leaves}`, /changed|cambi/i);
-  return h;
-}
+/** Abeto fijo sobre el piso de la arena (con 9 troncos la punta no se alcanza desde el suelo). */
+const buildSpruce = (rcon: RconOptions, x: number, z: number, height = 9): Promise<number> =>
+  buildSpruceAt(rcon, x, ARENA_Y, z, height);
 
 /** Cuenta (y borra) los bloques de tierra/adoquín que quedaron sobre el piso de la arena. */
 async function removeScaffold(rcon: RconOptions, ox: number, oz: number): Promise<number> {
@@ -312,6 +276,17 @@ async function chopLookedPhase(
 }
 
 /**
+ * ¿Está parado SOBRE su andamio (tierra), a una altura entera de al menos `minY`? No basta con
+ * estar alto: a veces alcanza los troncos desde el suelo o se para en hojas, y entonces no hay
+ * andamio que quitar (la prueba fallaba sin que el bot hiciera nada malo).
+ */
+function onOwnScaffold(bot: Bot, agentName: string, minY: number): boolean {
+  const feet = bot.players[agentName]?.entity?.position;
+  if (!feet || feet.y < minY || Math.abs(feet.y - Math.round(feet.y)) > 0.01) return false;
+  return bot.blockAt(feet.offset(0, -0.5, 0))?.name === 'dirt';
+}
+
+/**
  * Fase "para en el andamio": Benjamín vio que si le dice "para" mientras está arriba de su
  * pilar, la tierra queda puesta. Ahora, aunque lo cancelen, debe bajar y quitarla.
  */
@@ -332,18 +307,25 @@ async function stopOnScaffoldPhase(
   const working = await order(bot, agentName, '@bot tala este árbol', /voy a talar/i, 5_000);
   // Parado sobre su andamio: pies sobre el suelo y a una altura entera (no a mitad de un salto,
   // cuando todavía no alcanza a poner el bloque).
-  const standingHigh = (): boolean => {
-    const y = bot.players[agentName]?.entity?.position.y ?? 0;
-    return y >= ARENA_Y + 2 && Math.abs(y - Math.round(y)) < 0.01;
-  };
+  const standingHigh = (): boolean => onOwnScaffold(bot, agentName, ARENA_Y + 2);
   const elevated = await waitFor(standingHigh, 120_000, 100);
   await sleep(300);
+  const notice = waitForAgentChat(bot, agentName, /quito el andamio/i, 10_000);
   const stopReply = waitForAgentChat(bot, agentName, /detenido/i, 30_000);
+  const saidAt = Date.now();
   bot.chat('@bot para');
+  // Benjamín: "no hizo caso al primer 'para' o se demoró". Ahora avisa al tiro.
+  const noticed = await notice;
+  const noticeMs = Date.now() - saidAt;
   const stopped = await stopReply;
   await sleep(1500);
   const feet = bot.players[agentName]?.entity?.position;
   const scaffold = await removeScaffold(rcon, ox, oz);
+  record(
+    'Con "para" arriba del andamio: avisa al tiro',
+    noticed !== null && noticeMs < 2_000,
+    `avisó "${noticed ?? 'nada'}" a los ${noticeMs} ms`,
+  );
   record(
     'Con "para" arriba del andamio: baja y quita la tierra',
     working !== null &&
@@ -356,7 +338,52 @@ async function stopOnScaffoldPhase(
   );
 }
 
-/** Con `--solo-alto` corre solo las fases de árboles altos (5 a 7), para iterar rápido. */
+/**
+ * Fase "para, para": si el jugador insiste mientras baja del andamio, se detiene ya (aunque
+ * quede arriba). Con un "para" en un lago, Benjamín esperó 12 s y lo repitió.
+ */
+async function doubleStopPhase(
+  bot: Bot,
+  rcon: RconOptions,
+  agentName: string,
+  ox: number,
+  oz: number,
+): Promise<void> {
+  const a = { x: ox - 8, z: oz + 1 }; // donde estaba el abeto de la fase 5 (ya talado)
+  await buildSpruce(rcon, a.x, a.z);
+  await rconCommand(rcon, `clear ${agentName}`);
+  await rconCommand(rcon, `give ${agentName} dirt 8`);
+  await rconCommand(rcon, `tp ${agentName} ${ox - 3.5} ${ARENA_Y + 1} ${oz + 3.5}`);
+  await sleep(2000);
+  await lookAtTrunk(bot, a.x, a.z);
+
+  await order(bot, agentName, '@bot tala este árbol', /voy a talar/i, 5_000);
+  const standingHigh = (): boolean => onOwnScaffold(bot, agentName, ARENA_Y + 3);
+  const elevated = await waitFor(standingHigh, 120_000, 100);
+  await sleep(300);
+  const notice = waitForAgentChat(bot, agentName, /quito el andamio/i, 10_000);
+  const stopReply = waitForAgentChat(bot, agentName, /detenido/i, 30_000);
+  bot.chat('@bot para');
+  const noticed = await notice;
+  const secondAt = Date.now();
+  bot.chat('@bot para');
+  const stopped = await stopReply;
+  const stopMs = Date.now() - secondAt;
+  await sleep(1000);
+  // Si cortó la limpieza, sigue arriba del pilar (es lo que pidió el jugador al insistir).
+  const feetY = bot.players[agentName]?.entity?.position.y ?? 0;
+  record(
+    'Con "para" dos veces: se detiene ya (sin terminar de bajar)',
+    elevated && noticed !== null && stopped !== null && stopMs < 3_000 && feetY >= ARENA_Y + 2,
+    `subió: ${String(elevated)}; avisó: ${String(noticed !== null)}; respondió ` +
+      `"${stopped ?? 'nada'}" a los ${stopMs} ms del 2º "para"; pies en y=${feetY.toFixed(2)}`,
+  );
+  // Puede quedar arriba del pilar (es lo que pidió el jugador): bajarlo y limpiar.
+  await rconCommand(rcon, `tp ${agentName} ${ox + 0.5} ${ARENA_Y + 1} ${oz + 0.5}`);
+  await removeScaffold(rcon, ox, oz);
+}
+
+/** Con `--solo-alto` corre solo las fases de árboles altos (5 a 8), para iterar rápido. */
 const ONLY_TALL = process.argv.includes('--solo-alto');
 
 async function tallPhases(
@@ -372,6 +399,8 @@ async function tallPhases(
   await chopLookedPhase(bot, rcon, agentName, ox, oz);
   // ── 7. "Para" estando arriba del andamio ───────────────────────────────────
   await stopOnScaffoldPhase(bot, rcon, agentName, ox, oz);
+  // ── 8. "Para" dos veces: no esperar la limpieza ───────────────────────────
+  await doubleStopPhase(bot, rcon, agentName, ox, oz);
 }
 
 async function main(): Promise<void> {

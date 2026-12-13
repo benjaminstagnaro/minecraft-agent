@@ -1,6 +1,6 @@
 import type { Bot } from 'mineflayer';
 import pathfinderPkg from 'mineflayer-pathfinder';
-import type { Vec3 } from 'vec3';
+import { Vec3 } from 'vec3';
 
 const { Movements } = pathfinderPkg;
 
@@ -78,6 +78,10 @@ export function createMovements(bot: Bot): InstanceType<typeof Movements> {
   movements.allowParkour = true;
   // Caer más de 3 bloques quita vida. El pathfinder por defecto se tira hasta 4.
   movements.maxDropDown = SAFE_DROP;
+  // Por defecto poner un bloque cuesta como un paso: para salir de una cueva armaba un pilar con
+  // los adoquines que acababa de picar en vez de salir caminando por donde entró (lo vio
+  // Benjamín). Así solo construye si no hay un camino razonable (ej: la punta de un árbol alto).
+  movements.placeCost = PLACE_COST;
 
   const harmful = new Set(harmfulBlockIds(bot.registry));
   for (const id of harmful) movements.blocksToAvoid.add(id);
@@ -89,6 +93,62 @@ export function createMovements(bot: Bot): InstanceType<typeof Movements> {
 
 /** Costo que el pathfinder interpreta como "prohibido" (>= 100). */
 const FORBIDDEN = 100;
+
+/** Costo de poner un bloque (andamio) al moverse: como 8 pasos (el pathfinder trae 1). */
+export const PLACE_COST = 8;
+
+/**
+ * Que el pathfinder no use como andamio ciertos ítems (lo que se está juntando, o los
+ * ingredientes de lo que se va a fabricar). Devuelve cómo dejarlo como estaba.
+ */
+export function keepFromScaffolding(
+  movements: { scafoldingBlocks: number[] },
+  itemIds: Iterable<number>,
+): () => void {
+  const before = movements.scafoldingBlocks;
+  const keep = new Set(itemIds);
+  movements.scafoldingBlocks = before.filter((id) => !keep.has(id));
+  return () => {
+    movements.scafoldingBlocks = before;
+  };
+}
+
+/** Líquidos y plantas acuáticas (siempre están en agua). */
+const LIQUID_NAMES = new Set([
+  'water',
+  'lava',
+  'bubble_column',
+  'kelp',
+  'kelp_plant',
+  'seagrass',
+  'tall_seagrass',
+]);
+
+export function isLiquidBlock(
+  block: { name: string; properties: Record<string, unknown> } | undefined,
+): boolean {
+  if (!block) return false;
+  return LIQUID_NAMES.has(block.name) || block.properties.waterlogged === true;
+}
+
+/** Recargo por pasar por agua al trabajar; más si es profunda (la cabeza queda sumergida). */
+export const WATER_PENALTY = 10;
+export const DEEP_WATER_PENALTY = 40;
+
+/**
+ * Para el pathfinder nadar cuesta lo mismo que caminar (`liquidCost` = 1): para llegar a una
+ * grava cruzó un estanque, se hundió hasta el fondo con la cabeza bajo el agua y casi se ahoga
+ * (lo vio Benjamín en un lago). Con esto rodea el agua; no se prohíbe, para que pueda salir si
+ * ya está adentro.
+ */
+export function waterPenalty(
+  position: { x: number; y: number; z: number },
+  isLiquidAt: (x: number, y: number, z: number) => boolean,
+): number {
+  const { x, y, z } = position;
+  if (!isLiquidAt(x, y, z)) return 0;
+  return isLiquidAt(x, y + 1, z) ? DEEP_WATER_PENALTY : WATER_PENALTY;
+}
 
 type PathBlock = Parameters<InstanceType<typeof Movements>['safeToBreak']>[0];
 
@@ -109,5 +169,10 @@ export function createWorkMovements(
   // Ojo: el pathfinder NO suma el costo de exclusionAreasBreak (solo lo usa como sí/no), pero
   // sí suma exclusionAreasStep en cada bloque que atraviesa un movimiento. Por eso el recargo va aquí.
   if (passPenalty) movements.exclusionAreasStep.push(passPenalty);
+  const isLiquidAt = (x: number, y: number, z: number): boolean => {
+    const block = bot.blockAt(new Vec3(x, y, z));
+    return block !== null && isLiquidBlock({ name: block.name, properties: block.getProperties() });
+  };
+  movements.exclusionAreasStep.push((block) => waterPenalty(block.position, isLiquidAt));
   return movements;
 }

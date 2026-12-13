@@ -2,9 +2,16 @@ import type { Bot } from 'mineflayer';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
 import { z } from 'zod';
-import { createWorkMovements, SAFE_DROP } from '../bot/pathing.js';
+import { spanishName } from '../bot/names.js';
+import {
+  createWorkMovements,
+  isLiquidBlock,
+  keepFromScaffolding,
+  SAFE_DROP,
+} from '../bot/pathing.js';
 import { digBlock, gotoGoal, isAbortError, throwIfAborted, wait } from './abort.js';
 import { GoalDigFrom, GoalWithinReach } from './goals.js';
+import { digStairsDown, isFoundUnderground } from './stairs.js';
 import type { Tool, ToolContext, ToolResult } from './types.js';
 
 const { goals } = pathfinderPkg;
@@ -13,6 +20,15 @@ type Block = NonNullable<ReturnType<Bot['blockAt']>>;
 
 const SEARCH_RADIUS = 48;
 const MAX_CONSECUTIVE_FAILURES = 4;
+/**
+ * Si rompe tantos bloques seguidos sin conseguir nada, se detiene. Pasó con "rompe hojas de
+ * abeto": sin tijeras las hojas no sueltan nada y el bot habría pelado el bosque entero.
+ */
+const MAX_DIGS_WITHOUT_GAIN = 4;
+/** Escalones máximos al cavar hacia abajo buscando piedra o minerales. */
+const MAX_STAIR_STEPS = 20;
+/** Con `until_item`: máximo de bloques a romper buscando ese ítem (la grava suelta pedernal ~10%). */
+const MAX_UNTIL_DIGS = 64;
 const MAX_TREE_HEIGHT = 32;
 /** Máximo de troncos que consideramos parte de un mismo árbol (los robles oscuros son grandes). */
 const MAX_TREE_BLOCKS = 128;
@@ -33,7 +49,7 @@ export type BlockLookup = (x: number, y: number, z: number) => BlockInfo | undef
 const key = (x: number, y: number, z: number): string => `${x},${y},${z}`;
 
 export interface DigHazard {
-  kind: 'lava' | 'fall';
+  kind: 'lava' | 'fall' | 'hole';
   message: string;
 }
 
@@ -45,6 +61,28 @@ const FACES_6 = [
   [0, 0, 1],
   [0, 0, -1],
 ] as const;
+
+type At = (x: number, y: number, z: number) => boolean;
+
+/** Cómo está un bloque para picarlo: a la vista, enterrado, o con agua/lava al lado. */
+export type Exposure = 'exposed' | 'buried' | 'wet';
+
+/**
+ * ¿Se puede picar como lo haría un jugador? (salvo troncos, que tienen su propia lógica)
+ *  - Necesita al menos una cara al aire. El servidor deja picar un bloque enterrado con solo
+ *    estar cerca, pero lo que suelta queda atrapado en el hueco (pasó con piedra bajo la
+ *    tierra: Benjamín tuvo que desenterrar los adoquines).
+ *  - Nada de agua ni lava al lado: al abrir el hueco se inunda, y el bot termina bajo el agua
+ *    (pasó picando grava en un lago: casi se ahoga).
+ */
+export function exposure(x: number, y: number, z: number, isOpen: At, isLiquid: At): Exposure {
+  let open = false;
+  for (const [dx, dy, dz] of FACES_6) {
+    if (isLiquid(x + dx, y + dy, z + dz)) return 'wet';
+    if (isOpen(x + dx, y + dy, z + dz)) open = true;
+  }
+  return open ? 'exposed' : 'buried';
+}
 
 /**
  * ¿Es peligroso picar `target` desde donde está el bot (`feet` = posición exacta de sus pies)?
@@ -74,6 +112,18 @@ export function digHazard(
     const drop = target.y - ground;
     if (drop > SAFE_DROP) {
       return { kind: 'fall', message: `estoy parado encima y me caería ${drop} bloques` };
+    }
+  }
+
+  // Un bloque del suelo (a la altura de los pies o más abajo) con aire debajo: al picarlo queda
+  // un hoyo hondo donde alguien se puede caer (una cueva). Pasó en la prueba al juntar tierra:
+  // picó alrededor de su hoyo y la tierra cayó 64 bloques. Los troncos altos no cuentan: están
+  // sobre los pies y debajo suele haber aire porque ya talaste los de abajo.
+  if (target.y < Math.floor(feet.y)) {
+    let air = 0;
+    while (air < 64 && !isSolidAt(target.x, target.y - 1 - air, target.z)) air++;
+    if (air + 1 > SAFE_DROP) {
+      return { kind: 'hole', message: `abriría un hoyo de ${air + 1} bloques de profundidad` };
     }
   }
   return undefined;
@@ -188,6 +238,19 @@ export function pickNextTarget<T extends Positioned>(
   )[0];
 }
 
+/**
+ * Aviso de los troncos que quedan en un árbol talado a medias porque ya se juntó lo pedido
+ * (ej: Claude pidió 4 y el árbol tenía 9). Sin esto, la orden siguiente ("alcanza los que te
+ * faltaron") no sabía que el árbol seguía en pie y talaba todos los de alrededor (pasó en
+ * smoke:agent). Da la posición del más bajo: sirve como `tree` para seguir con ese árbol.
+ */
+export function treeLeftNote(left: readonly Point[]): string {
+  if (left.length === 0) return '';
+  const low = left.reduce((a, b) => (b.y < a.y ? b : a));
+  const remaining = left.length === 1 ? 'queda 1 tronco' : `quedan ${left.length} troncos`;
+  return ` En ese árbol ${remaining} (uno en ${low.x} ${low.y} ${low.z}).`;
+}
+
 /** Claves de las posiciones candidatas en la misma columna (x, z): el "árbol" completo. */
 export function positionsInColumn(
   x: number,
@@ -244,8 +307,17 @@ const input = z.object({
     .object({ x: z.number().int(), y: z.number().int(), z: z.number().int() })
     .optional()
     .describe(
-      'Opcional: talar SOLO el árbol que tiene un tronco en esta posición (completo, hasta ' +
-        '`count`). Ej: el árbol que está mirando el jugador.',
+      'Opcional: talar SOLO el árbol que tiene un tronco en esta posición (hasta `count`; para ' +
+        'el árbol completo usa count 64, se detiene al terminarlo). Ej: el árbol que mira el ' +
+        'jugador, o uno que quedó a medias (usa la posición de un tronco que quedó).',
+    ),
+  until_item: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'Opcional: el ítem que cuenta para `count`, cuando no es lo que suelta siempre el bloque. ' +
+        'Ej: picar grava hasta tener 1 pedernal: blocks ["gravel"], until_item "flint", count 1.',
     ),
 });
 
@@ -256,7 +328,11 @@ export const collectBlockTool: Tool<typeof input> = {
     'disponible y recoge lo que sueltan, hasta conseguir `count` ítems. Solo tala troncos de ' +
     'árboles naturales (nunca de construcciones). Falla con explicación si no hay más bloques, ' +
     'si falta la herramienta adecuada (ej: pico para piedra) o si el inventario está lleno. ' +
-    'Con `tree`, tala solo ese árbol, de abajo hacia arriba, hasta terminarlo.',
+    'Con `tree`, tala solo ese árbol, de abajo hacia arriba, hasta terminarlo. Sin `tree` tala ' +
+    'cualquier árbol cercano: para seguir con uno que quedó a medias, pasa `tree`. Con ' +
+    '`until_item`, pica hasta tener `count` de ese ítem ("hasta conseguir un pedernal"). Para ' +
+    'piedra y minerales: si no hay a la vista (o no llega), cava solo una escalera hacia abajo ' +
+    'hasta encontrarlos y vuelve a subir; no hace falta juntar tierra ni planificar eso.',
   input,
   timeoutMs: 5 * 60_000,
   run: collect,
@@ -270,6 +346,14 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
   if (unknown.length > 0)
     return { ok: false, message: `No conozco el bloque: ${unknown.join(', ')}.` };
 
+  // "Hasta tener X": cuenta ese ítem en vez de lo que suelta el bloque (Benjamín pidió "rompe
+  // grava hasta un pedernal" y Claude solo podía decir "junta 10 gravas": siguió de largo).
+  const untilItem = args.until_item ? bot.registry.itemsByName[args.until_item] : undefined;
+  if (args.until_item && !untilItem) {
+    return { ok: false, message: `No conozco el ítem: ${args.until_item}.` };
+  }
+  const goal = untilItem ? spanishName(untilItem.name) : label;
+
   const targets = args.blocks.map((name) => bot.registry.blocksByName[name]!);
   const targetIds = new Set(targets.map((b) => b.id));
   // Lo que sueltan (piedra → adoquín, pasto → tierra). Si no suelta nada, contamos el mismo ítem.
@@ -280,6 +364,8 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       return drops.length > 0 ? drops : sameItem !== undefined ? [sameItem] : [];
     }),
   );
+  // minecraft-data no lista los drops "por suerte" (grava → pedernal): recogerlo igual.
+  if (untilItem) dropIds.add(untilItem.id);
   const countDrops = (): number =>
     bot.inventory.items().reduce((sum, item) => sum + (dropIds.has(item.type) ? item.count : 0), 0);
 
@@ -310,6 +396,8 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       (targetIds.has(block.type) && isNatural(block)),
     (block) => (isLeaves(block) ? LEAF_PENALTY : 0),
   );
+  // No construir con lo que está juntando: armaba pilares con los adoquines recién picados.
+  keepFromScaffolding(workMovements, dropIds);
   bot.pathfinder.setMovements(workMovements);
 
   const scaffoldNames = new Set(
@@ -329,10 +417,78 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
   bot.on('blockUpdate', onBlockUpdate);
 
   const start = countDrops();
-  const gained = (): number => countDrops() - start;
+  /** Todo lo que recogió (para el freno de "rompo y no suelta nada"). */
+  const pickedUp = (): number => countDrops() - start;
+  const goalStart = untilItem ? bot.inventory.count(untilItem.id, null) : 0;
+  /** Lo que cuenta para `count`: lo recogido o, con `until_item`, solo ese ítem. */
+  const gained = (): number =>
+    untilItem ? bot.inventory.count(untilItem.id, null) - goalStart : pickedUp();
+  let broken = 0;
+  /** "Junté 3 de 10 grava" o, con `until_item`, "Conseguí 0 de 1 pedernal (rompí 12 grava)". */
+  const progress = (): string =>
+    untilItem
+      ? `Conseguí ${gained()} de ${args.count} ${goal} (rompí ${broken} ${label})`
+      : `Junté ${gained()} de ${args.count} ${label}`;
   const failed = new Set<string>();
   let consecutiveFailures = 0;
+  let digsWithoutGain = 0;
+  // Sin tierra ni adoquines no puede armar un andamio para llegar a la punta de un árbol alto.
+  const scaffoldHint = (): string =>
+    !targets.some((b) => isLogName(b.name)) ||
+    workMovements.scafoldingBlocks.some((id) => bot.inventory.count(id, null) > 0)
+      ? ''
+      : ' Para subir necesito tierra o adoquines en el inventario (no tengo).';
   let checkedHarvest = false;
+
+  // Escalera hacia abajo (piedra, minerales): casi nunca están a la vista. Se intenta una vez por
+  // tarea, si no hay ninguno a la vista o no logra llegar a los que ve (ej: piedra de una cueva).
+  const targetNames = new Set(targets.map((b) => b.name));
+  const canDigStairs = !args.tree && targets.every((b) => isFoundUnderground(b.name));
+  let stairsTried = false;
+  const lacksTool = (): boolean =>
+    targets.every((b) => {
+      const tools = b.harvestTools;
+      return (
+        tools !== undefined &&
+        !Object.keys(tools).some((id) => bot.inventory.count(Number(id), null) > 0)
+      );
+    });
+  const tryStairs = async (): Promise<ToolResult | undefined> => {
+    if (!canDigStairs || stairsTried) return undefined;
+    stairsTried = true;
+    if (lacksTool()) {
+      return {
+        ok: false,
+        message: `Para juntar ${label} necesito una herramienta adecuada (ej: un pico) y no tengo.`,
+        data: { needsTool: true },
+      };
+    }
+    const stairs = await digStairsDown(ctx, {
+      isTarget: (name) => targetNames.has(name),
+      done: () => gained() >= args.count,
+      maxSteps: MAX_STAIR_STEPS,
+    });
+    const note =
+      stairs.steps > 0
+        ? ` (cavé una escalera de ${stairs.steps} escalones` +
+          `${stairs.returned ? ' y volví a subir' : ', pero no pude volver a subir'})`
+        : '';
+    if (gained() >= args.count) {
+      return {
+        ok: true,
+        message: untilItem
+          ? `Listo: conseguí ${gained()} ${goal}${note}.`
+          : `Listo: junté ${gained()} ${label}${note}.`,
+        data: { gained: gained(), stairs: stairs.steps },
+      };
+    }
+    return {
+      ok: false,
+      message: `${progress()}${note}: ${stairs.stop ?? 'no encontré más'}.`,
+      data: { gained: gained(), stairs: stairs.steps },
+    };
+  };
+
   // Troncos que quedan del árbol que está talando: se terminan antes de pasar a otro, para no
   // dejar árboles a medias con troncos flotando (lo reportó Benjamín probando en el juego).
   let currentTree = new Set<string>();
@@ -344,6 +500,24 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
   const isTargetAt = (x: number, y: number, z: number): boolean => {
     const block = bot.blockAt(new Vec3(x, y, z));
     return block !== null && targetIds.has(block.type);
+  };
+  const isLiquidAt = (x: number, y: number, z: number): boolean => isLiquidBlock(lookup(x, y, z));
+  const isOpenAt = (x: number, y: number, z: number): boolean => {
+    const block = bot.blockAt(new Vec3(x, y, z));
+    return block !== null && block.boundingBox === 'empty' && !isLiquidAt(x, y, z);
+  };
+  // Salvo troncos (tienen su propia lógica de árbol), solo bloques a la vista y sin agua ni lava
+  // al lado (ver `exposure`). Se filtra DURANTE la búsqueda: con la piedra, los 128 más cercanos
+  // suelen estar todos enterrados. Se anota lo descartado para explicarlo si no queda nada.
+  const wetSeen = new Set<string>();
+  let sawBuried = false;
+  const canReach = (block: Block): boolean => {
+    if (isLogName(block.name)) return true;
+    const { x, y, z } = block.position;
+    const state = exposure(x, y, z, isOpenAt, isLiquidAt);
+    if (state === 'wet') wetSeen.add(key(x, y, z));
+    if (state === 'buried') sawBuried = true;
+    return state === 'exposed';
   };
 
   // Modo "tala este árbol": solo los troncos conectados al indicado.
@@ -373,7 +547,7 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       if (bot.inventory.emptySlotCount() === 0) {
         return {
           ok: false,
-          message: `Tengo el inventario lleno. Junté ${gained()} ${label}.`,
+          message: `Tengo el inventario lleno. ${progress()}.`,
           data: { gained: gained() },
         };
       }
@@ -381,7 +555,12 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       // Candidatos: los más cercanos que no hayan fallado y que no sean de construcciones.
       const positions = treeOnly
         ? treeLeft()
-        : bot.findBlocks({ matching: [...targetIds], maxDistance: SEARCH_RADIUS, count: 128 });
+        : bot.findBlocks({
+            matching: [...targetIds],
+            maxDistance: SEARCH_RADIUS,
+            count: 128,
+            useExtraInfo: canReach,
+          });
       let skippedBuilt = 0;
       const candidates: Block[] = [];
       for (const pos of positions) {
@@ -398,30 +577,41 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       const target = pickNextTarget(candidates, here, currentTree);
 
       if (!target && treeOnly) {
-        const left = treeLeft().length;
-        return left === 0
-          ? {
-              ok: true,
-              message: `Listo: talé el árbol completo (junté ${gained()} ${label}).`,
-              data: { gained: gained() },
-            }
-          : {
-              ok: false,
-              message:
-                `Talé parte del árbol (junté ${gained()} ${label}), pero no logro llegar a ` +
-                `${left} troncos.`,
-              data: { gained: gained(), left },
-            };
-      }
-      if (!target) {
-        const built =
-          skippedBuilt > 0
-            ? ` (vi ${skippedBuilt} que parecen de una construcción y no los toqué)`
-            : '';
+        const left = treeLeft();
+        if (left.length === 0) {
+          return {
+            ok: true,
+            message: `Listo: talé el árbol completo (junté ${gained()} ${label}).`,
+            data: { gained: gained() },
+          };
+        }
+        // Dónde quedó lo que no alcanzó (para una orden siguiente como "trata de llegar").
+        const top = left.reduce((a, b) => (b.y > a.y ? b : a));
         return {
           ok: false,
-          message: `Junté ${gained()} de ${args.count} ${label}: no encuentro más cerca${built}.`,
-          data: { gained: gained(), skippedBuilt },
+          message:
+            `Talé parte del árbol (junté ${gained()} ${label}), pero no logro llegar a ` +
+            `${left.length} troncos (el más alto en ${top.x} ${top.y} ${top.z}).${scaffoldHint()}`,
+          data: { gained: gained(), left: left.length, highest: { x: top.x, y: top.y, z: top.z } },
+        };
+      }
+      if (!target) {
+        // Ninguno a la vista: si es piedra o un mineral, bajar a buscarlo con una escalera.
+        const viaStairs = await tryStairs();
+        if (viaStairs) return viaStairs;
+        // Por qué no hay más: así Claude (o el jugador) sabe qué hacer.
+        const skipped = [
+          skippedBuilt > 0 ? `vi ${skippedBuilt} que parecen de una construcción` : '',
+          wetSeen.size > 0
+            ? `hay ${wetSeen.size} bajo el agua o junto a agua o lava (me podría ahogar)`
+            : '',
+          sawBuried ? 'otros están enterrados y no se ven' : '',
+        ].filter(Boolean);
+        const why = skipped.length > 0 ? ` (${skipped.join('; ')}: no los toqué)` : '';
+        return {
+          ok: false,
+          message: `${progress()}: no encuentro más cerca${why}.`,
+          data: { gained: gained(), skippedBuilt, wet: wetSeen.size, buried: sawBuried },
         };
       }
 
@@ -432,6 +622,8 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
           return {
             ok: false,
             message: `Para juntar ${label} necesito una herramienta adecuada (ej: un pico) y no tengo.`,
+            // Un comando fijo puede pasarle esto a Claude: él sí puede fabricar el pico primero.
+            data: { needsTool: true },
           };
         }
         checkedHarvest = true;
@@ -455,6 +647,11 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
           hazard = digHazard(fresh.position, bot.entity.position, nameAt, isSolidAt);
         }
         if (hazard) throw new Error(`no lo pico por seguridad: ${hazard.message}`);
+        // El agua pudo correr hasta aquí desde la búsqueda (ej: al picar el bloque de al lado).
+        const { x: fx, y: fy, z: fz } = fresh.position;
+        if (!isLogName(fresh.name) && exposure(fx, fy, fz, isOpenAt, isLiquidAt) === 'wet') {
+          throw new Error('no lo pico por seguridad: tiene agua o lava al lado');
+        }
 
         const tool = bot.pathfinder.bestHarvestTool(fresh);
         if (tool) await bot.equip(tool, 'hand');
@@ -466,25 +663,51 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
           `Pico ${fresh.position.toString()} desde ${me.position.toString()} ` +
             `(enSuelo=${String(me.onGround)}, tiempo estimado ${bot.digTime(fresh)} ms)`,
         );
+        const pickedBefore = pickedUp();
         await digBlock(bot, fresh, signal);
         const t3 = Date.now();
         await pickUpDrops(ctx, fresh.position, dropIds, isLeavesAt, isSolidAt);
         const t4 = Date.now();
 
         consecutiveFailures = 0;
-        // Lo que queda conectado a este tronco es "el árbol actual".
+        broken++;
+        digsWithoutGain = pickedUp() > pickedBefore ? 0 : digsWithoutGain + 1;
+        if (digsWithoutGain >= MAX_DIGS_WITHOUT_GAIN) {
+          return {
+            ok: false,
+            message:
+              `Rompí ${digsWithoutGain} ${label} seguidos y no soltaron nada que pueda recoger: ` +
+              'puede que necesiten una herramienta especial (por ejemplo, tijeras para las ' +
+              'hojas). Me detuve para no romper más.',
+            data: { gained: gained(), brokenWithoutDrops: digsWithoutGain },
+          };
+        }
+        // "Hasta tener X" depende de la suerte (el pedernal sale ~1 de cada 10 gravas): con tope.
+        if (untilItem && broken >= MAX_UNTIL_DIGS && gained() < args.count) {
+          return {
+            ok: false,
+            message: `${progress()}: me detuve para no seguir rompiendo.`,
+            data: { gained: gained(), broken },
+          };
+        }
+        // Lo que queda conectado a este tronco es "el árbol actual". SOLO para troncos: con piedra
+        // o grava, "el árbol" era toda la veta y elegía los de más abajo (piedra enterrada, grava
+        // del fondo del lago). Lo vio Benjamín en el juego.
         const { x, y, z } = fresh.position;
-        currentTree = connectedBlocks(neighbors26(x, y, z), isTargetAt);
+        const isLog = isLogName(fresh.name);
+        currentTree = isLog ? connectedBlocks(neighbors26(x, y, z), isTargetAt) : new Set();
         log.info(
-          `Llevo ${gained()}/${treeOnly?.size ?? args.count} ${label} (${fresh.name} en ${x},${y},${z}; ` +
-            `quedan ${currentTree.size} en este árbol)`,
+          `Llevo ${gained()}/${treeOnly?.size ?? args.count} ${goal} (${fresh.name} en ${x},${y},${z}` +
+            (isLog ? `; quedan ${currentTree.size} en este árbol)` : ')'),
         );
         log.debug(
           `Tiempos: caminar ${t1 - t0} ms, revisar ${t2 - t1} ms, picar ${t3 - t2} ms, ` +
             `recoger ${t4 - t3} ms`,
         );
         // Árbol terminado: bajar del andamio antes de seguir (no dejar pilares ni quedar arriba).
-        if (currentTree.size === 0) await climbDown(ctx, isOwn, isLeavesAt, isSolidAt, placedByMe);
+        if (isLog && currentTree.size === 0) {
+          await climbDown(ctx, isOwn, isLeavesAt, isSolidAt, placedByMe);
+        }
       } catch (error) {
         if (isAbortError(error)) throw error;
         failed.add(target.position.toString());
@@ -501,26 +724,43 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
           error,
         );
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+          // Los ve pero no llega (ej: piedra en una cueva o en lo alto de un cerro): escalera.
+          const viaStairs = await tryStairs();
+          if (viaStairs) return viaStairs;
           return {
             ok: false,
-            message: `Junté ${gained()} de ${args.count} ${label}: no logro llegar a los que quedan.`,
+            message: `${progress()}: no logro llegar a los que quedan.` + scaffoldHint(),
             data: { gained: gained() },
           };
         }
       }
     }
 
+    // Con `tree` y menos de lo que tenía el árbol: avisar que quedó a medias y dónde.
+    const left = treeOnly ? treeLeft() : [];
     return {
       ok: true,
-      message: `Listo: junté ${gained()} ${label}.`,
-      data: { gained: gained(), total: countDrops() },
+      message: untilItem
+        ? `Listo: conseguí ${gained()} ${goal} (rompí ${broken} ${label}).`
+        : `Listo: junté ${gained()} ${label}.${treeLeftNote(left)}`,
+      data: { gained: gained(), total: countDrops(), treeLeft: left.length, broken },
     };
   } finally {
     // Termine como termine, también si lo cancelan ("para", "sígueme"): bajar del andamio y no
     // dejar la tierra puesta (lo vio Benjamín). El ejecutor espera a que esto termine antes de
     // la orden siguiente, así que no se cruza con ella. Es seguro: baja de a 1 bloque.
+    // Si lo cancelaron, avisar al tiro: si no, parece que no hace caso mientras baja.
+    // Un segundo "para" (forceStop) corta la limpieza.
     if (placedByMe.size > 0) {
-      const cleanup = signal.aborted ? AbortSignal.timeout(20_000) : signal;
+      let cleanup = signal;
+      if (signal.aborted) {
+        ctx.say(
+          'Paro: primero quito el andamio que puse (dime "para" otra vez si no quieres esperar).',
+        );
+        const stops = [AbortSignal.timeout(10_000)];
+        if (ctx.forceStop) stops.push(ctx.forceStop);
+        cleanup = AbortSignal.any(stops);
+      }
       await climbDown({ ...ctx, signal: cleanup }, isOwn, isLeavesAt, isSolidAt, placedByMe).catch(
         (error: unknown) => log.warn('No pude bajar del andamio', error),
       );
@@ -530,18 +770,22 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
   }
 }
 
-type At = (x: number, y: number, z: number) => boolean;
-
 /**
  * Espera a que el pathfinder termine lo que está haciendo y el bot pise suelo. Ojo:
  * `pathfinder.stop()` no frena en seco; termina el movimiento en curso (ej: saltar y poner
  * un bloque del pilar), que se cruzaba con lo siguiente que hacía el bot.
  */
+/** ¿Está en el agua? (prismarine-physics lo calcula, pero los tipos de mineflayer no lo traen) */
+const inWater = (bot: Bot): boolean =>
+  (bot.entity as typeof bot.entity & { isInWater?: boolean }).isInWater === true;
+
 async function settle(bot: Bot, signal: AbortSignal, timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const busy = bot.pathfinder.isMoving() || bot.pathfinder.isBuilding();
-    if (!busy && bot.entity.onGround) return;
+    // En el agua nunca "toca el suelo": esperar no sirve y gastaba los 3 s enteros cada vez
+    // (con un "para" en un lago tardó 12 s en detenerse).
+    if (!busy && (bot.entity.onGround || inWater(bot))) return;
     await wait(100, signal);
   }
 }
@@ -573,8 +817,10 @@ async function climbDown(
       if (block && block.boundingBox === 'block') await digBlock(bot, block, signal);
       placed.delete(key(x, y, z));
     }
-    // Esperar a caer y tocar suelo antes de mirar de nuevo qué hay bajo los pies.
+    // Esperar a caer y tocar suelo antes de mirar de nuevo qué hay bajo los pies (en el agua
+    // no toca suelo: no esperar).
     for (let i = 0; i < 30; i++) {
+      if (inWater(bot)) break;
       if (bot.entity.onGround && bot.entity.position.y < before - 0.5) break;
       await wait(100, signal);
     }

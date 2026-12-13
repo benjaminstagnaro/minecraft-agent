@@ -30,8 +30,12 @@ export function record(name: string, ok: boolean, detail: string): void {
   console.log(`${ok ? '✔' : '✖'} ${name}: ${detail}`);
 }
 
+let finished = false;
+
 /** Imprime el resumen y termina el proceso con código 0 (todo OK) o 1. */
 export function finish(): void {
+  if (finished) return;
+  finished = true;
   const failed = results.filter((r) => !r.ok).length;
   console.log(
     `\n${failed === 0 ? 'PRUEBA OK' : 'PRUEBA FALLIDA'}: ${results.length - failed}/${results.length} chequeos`,
@@ -89,6 +93,77 @@ export async function rconExpect(rcon: RconOptions, command: string, ok: RegExp)
   return response;
 }
 
+// ─────────────────────────────── mundo ───────────────────────────────
+
+const FILLED = /filled|rellen/i;
+
+/** Cuántos ítems del tipo/etiqueta tiene un jugador (sin quitárselos: `clear ... 0`). */
+export async function countItems(rcon: RconOptions, player: string, item: string): Promise<number> {
+  const response = await rconCommand(rcon, `clear ${player} ${item} 0`);
+  const match = /(\d+)/.exec(response);
+  return match ? Number(match[1]) : 0;
+}
+
+/** Troncos de un tipo en la columna (x, z), entre las alturas `fromY` y `toY`. */
+export async function logsInColumn(
+  rcon: RconOptions,
+  x: number,
+  z: number,
+  fromY: number,
+  toY: number,
+  log = 'oak_log',
+): Promise<number> {
+  let count = 0;
+  for (let y = fromY; y <= toY; y++) {
+    const response = await rconCommand(rcon, `execute if block ${x} ${y} ${z} minecraft:${log}`);
+    if (/passed|superad|correct/i.test(response)) count++;
+  }
+  return count;
+}
+
+/**
+ * Abeto fijo sobre el suelo `groundY`, con copa de hojas naturales (persistent=false): para el
+ * bot es un árbol de verdad. Con 9 troncos, los 3 de arriba no se alcanzan desde el suelo.
+ */
+export async function buildSpruceAt(
+  rcon: RconOptions,
+  x: number,
+  groundY: number,
+  z: number,
+  height = 9,
+): Promise<number> {
+  const y = groundY;
+  const h = height;
+  const leaves = 'spruce_leaves[persistent=false,distance=1]';
+  // Capas de la copa (altura sobre el piso, radio), alternadas como un abeto real.
+  const layers = (
+    [
+      [h - 5, 2],
+      [h - 4, 1],
+      [h - 3, 2],
+      [h - 2, 1],
+      [h - 1, 1],
+      [h, 1],
+    ] as [number, number][]
+  ).filter(([dy]) => dy >= 2);
+  await rconExpect(rcon, `fill ${x} ${y + 1} ${z} ${x} ${y + h} ${z} spruce_log`, FILLED);
+  for (const [dy, r] of layers) {
+    await rconExpect(
+      rcon,
+      `fill ${x - r} ${y + dy} ${z - r} ${x + r} ${y + dy} ${z + r} ${leaves} replace air`,
+      FILLED,
+    );
+  }
+  // "Could not set the block" = ya había una hoja igual ahí (de un árbol anterior en el mismo
+  // lugar que aún no se deshace): para la prueba da lo mismo.
+  await rconExpect(
+    rcon,
+    `setblock ${x} ${y + h + 1} ${z} ${leaves}`,
+    /changed|cambi|could not set/i,
+  );
+  return h;
+}
+
 // ─────────────────────────────── probador ───────────────────────────────
 
 /** Conecta el bot probador (verificando antes que sea el servidor de pruebas). */
@@ -112,6 +187,18 @@ export async function connectTester(config: AppConfig): Promise<Bot> {
   });
   // El probador se mueve con la misma configuración que el agente (no rompe nada, esquiva bayas).
   bot.pathfinder.setMovements(createMovements(bot));
+  // Si el probador se desconecta a mitad de la prueba, Node se queda sin nada pendiente y termina
+  // SIN imprimir el resumen (pasó: la prueba "se cortaba" sin error). Que quede a la vista.
+  bot.on('kicked', (reason) =>
+    console.log(`✖ El probador fue expulsado: ${JSON.stringify(reason)}`),
+  );
+  bot.on('error', (error) => console.log(`✖ Error de conexión del probador: ${String(error)}`));
+  bot.on('end', (reason) => {
+    if (!finished) {
+      record('Prueba', false, `el probador se desconectó a mitad de la prueba (${reason})`);
+      finish();
+    }
+  });
 
   if (!bot.players[config.bot.name]) {
     bot.quit();
