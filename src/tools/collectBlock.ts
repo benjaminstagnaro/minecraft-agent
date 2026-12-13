@@ -3,7 +3,12 @@ import pathfinderPkg from 'mineflayer-pathfinder';
 import { Vec3 } from 'vec3';
 import { z } from 'zod';
 import { spanishName } from '../bot/names.js';
-import { createWorkMovements, isLiquidBlock, SAFE_DROP } from '../bot/pathing.js';
+import {
+  createWorkMovements,
+  isLiquidBlock,
+  keepFromScaffolding,
+  SAFE_DROP,
+} from '../bot/pathing.js';
 import { digBlock, gotoGoal, isAbortError, throwIfAborted, wait } from './abort.js';
 import { GoalDigFrom, GoalWithinReach } from './goals.js';
 import { digStairsDown, isFoundUnderground } from './stairs.js';
@@ -391,6 +396,8 @@ async function collect(ctx: ToolContext, args: z.infer<typeof input>): Promise<T
       (targetIds.has(block.type) && isNatural(block)),
     (block) => (isLeaves(block) ? LEAF_PENALTY : 0),
   );
+  // No construir con lo que está juntando: armaba pilares con los adoquines recién picados.
+  keepFromScaffolding(workMovements, dropIds);
   bot.pathfinder.setMovements(workMovements);
 
   const scaffoldNames = new Set(

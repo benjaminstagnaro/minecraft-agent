@@ -78,6 +78,10 @@ export function createMovements(bot: Bot): InstanceType<typeof Movements> {
   movements.allowParkour = true;
   // Caer más de 3 bloques quita vida. El pathfinder por defecto se tira hasta 4.
   movements.maxDropDown = SAFE_DROP;
+  // Por defecto poner un bloque cuesta como un paso: para salir de una cueva armaba un pilar con
+  // los adoquines que acababa de picar en vez de salir caminando por donde entró (lo vio
+  // Benjamín). Así solo construye si no hay un camino razonable (ej: la punta de un árbol alto).
+  movements.placeCost = PLACE_COST;
 
   const harmful = new Set(harmfulBlockIds(bot.registry));
   for (const id of harmful) movements.blocksToAvoid.add(id);
@@ -89,6 +93,25 @@ export function createMovements(bot: Bot): InstanceType<typeof Movements> {
 
 /** Costo que el pathfinder interpreta como "prohibido" (>= 100). */
 const FORBIDDEN = 100;
+
+/** Costo de poner un bloque (andamio) al moverse: como 8 pasos (el pathfinder trae 1). */
+export const PLACE_COST = 8;
+
+/**
+ * Que el pathfinder no use como andamio ciertos ítems (lo que se está juntando, o los
+ * ingredientes de lo que se va a fabricar). Devuelve cómo dejarlo como estaba.
+ */
+export function keepFromScaffolding(
+  movements: { scafoldingBlocks: number[] },
+  itemIds: Iterable<number>,
+): () => void {
+  const before = movements.scafoldingBlocks;
+  const keep = new Set(itemIds);
+  movements.scafoldingBlocks = before.filter((id) => !keep.has(id));
+  return () => {
+    movements.scafoldingBlocks = before;
+  };
+}
 
 /** Líquidos y plantas acuáticas (siempre están en agua). */
 const LIQUID_NAMES = new Set([

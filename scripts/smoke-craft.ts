@@ -10,6 +10,8 @@
  *      se comiera los tablones del pico, fallaría; debe hacer tablones con el tronco primero.
  *   5. Un cofre: debe usar la mesa que ya puso (no poner otra).
  *   6. Un pico de piedra sin piedra → debe decir qué falta.
+ *   7. Un pico de piedra con una mesa a la vista pero inalcanzable → pone una propia y no gasta
+ *      los adoquines como andamio.
  *
  * Requisitos: servidor encendido (npm run server:start) y agente conectado (npm run dev).
  * Uso: npm run smoke:craft
@@ -145,6 +147,33 @@ async function main(): Promise<void> {
     const tables = await rconCommand(rcon, `fill ${box} air replace crafting_table`);
     const placed = Number(/(\d+)/.exec(tables)?.[1] ?? 0);
     record('Puso exactamente una mesa', placed === 1, `mesas en la plataforma: ${placed}`);
+
+    // 7. Mesa que se ve pero no se alcanza (arriba de un pilar de vidrio). Benjamín: desde una
+    //    cueva no llegaba a la mesa, y armó un pilar con los adoquines del pico. Ahora no debe
+    //    tocar los adoquines y, si no llega, poner una mesa propia.
+    await rconExpect(
+      rcon,
+      `fill ${ox - 5} ${y + 1} ${oz - 4} ${ox - 5} ${y + 3} ${oz - 4} glass`,
+      FILLED,
+    );
+    await rconExpect(
+      rcon,
+      `setblock ${ox - 5} ${y + 4} ${oz - 4} crafting_table`,
+      /changed|cambi/i,
+    );
+    await rconCommand(rcon, `clear ${agent}`);
+    await rconCommand(rcon, `give ${agent} cobblestone 3`);
+    await rconCommand(rcon, `give ${agent} stick 2`);
+    await rconCommand(rcon, `give ${agent} oak_planks 4`);
+    await rconCommand(rcon, `tp ${agent} ${ox + 0.5} ${y + 1} ${oz + 0.5}`);
+    await sleep(1500);
+    reply = await ask('@bot craftea un pico de piedra', 90_000);
+    const stonePickaxes = await items('stone_pickaxe');
+    record(
+      'Mesa inalcanzable: pone una propia y no gasta los adoquines',
+      /listo: hice 1 pico de piedra/i.test(reply) && stonePickaxes === 1,
+      `${reply} | picos de piedra: ${stonePickaxes}, adoquines: ${await items('cobblestone')}`,
+    );
   } finally {
     await rconCommand(rcon, `tp ${agent} ${home.x} ${home.y} ${home.z}`);
     await rconCommand(rcon, `tp ${TESTER_NAME} ${home.x} ${home.y} ${home.z}`);

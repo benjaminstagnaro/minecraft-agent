@@ -43,7 +43,7 @@ describe('parseConfig: IA', () => {
     expect(parseConfig({ ANTHROPIC_API_KEY: KEY, ...models }).ai).toEqual({
       fastModel: 'claude-haiku-5-5',
       plannerModel: 'claude-opus-5-5',
-      maxSteps: 12,
+      maxSteps: 20,
     });
     expect(parseConfig({ ANTHROPIC_API_KEY: KEY, ...models, MAX_STEPS: '5' }).ai?.maxSteps).toBe(5);
   });

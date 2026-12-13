@@ -43,7 +43,7 @@ const envSchema = z.object({
     .regex(CLAUDE_MODEL, 'debe ser un ID de modelo, ej: claude-opus-5-5')
     .optional(),
   // Límite de costo: máximo de llamadas al modelo por tarea. Al llegar, el agente se detiene.
-  MAX_STEPS: z.coerce.number().int().min(1).max(50).default(12),
+  MAX_STEPS: z.coerce.number().int().min(1).max(50).default(20),
 });
 
 export interface AppConfig {

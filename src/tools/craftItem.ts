@@ -2,6 +2,7 @@ import type { Bot } from 'mineflayer';
 import pathfinderPkg from 'mineflayer-pathfinder';
 import { z } from 'zod';
 import { ALL_PLANKS, spanishName } from '../bot/names.js';
+import { keepFromScaffolding } from '../bot/pathing.js';
 import { abortable, gotoGoal, isAbortError, throwIfAborted } from './abort.js';
 import { findFreeSpotNear, placeOnTop } from './placement.js';
 import type { Tool, ToolContext, ToolResult } from './types.js';
@@ -89,7 +90,7 @@ export const craftItemTool: Tool<typeof input> = {
 };
 
 async function craft(ctx: ToolContext, args: z.infer<typeof input>): Promise<ToolResult> {
-  const { bot, signal } = ctx;
+  const { bot, signal, log } = ctx;
   const label = args.label ?? spanishName(args.items[0] ?? '');
 
   const unknown = args.items.filter((name) => !bot.registry.itemsByName[name]);
@@ -132,21 +133,28 @@ async function craft(ctx: ToolContext, args: z.infer<typeof input>): Promise<Too
       // Reservar los ingredientes del pedido: si hay que fabricar la mesa, que no se coma
       // los tablones que necesita el pico (por ejemplo).
       const reserve = recipeNeeds(recipe, Math.ceil(args.count / recipe.result.count));
-      const table = await ensureCraftingTable(ctx, reserve);
+      let table = await ensureCraftingTable(ctx, reserve);
       if ('error' in table)
         return { ok: false, message: `No puedo craftear ${label}: ${table.error}.` };
       throwIfAborted(signal);
-      await gotoGoal(
-        bot,
-        new goals.GoalNear(
-          table.block.position.x,
-          table.block.position.y,
-          table.block.position.z,
-          2,
-        ),
-        signal,
-        20_000,
-      );
+      // Al caminar a la mesa, no usar los ingredientes como andamio: para salir de una cueva
+      // gastó los adoquines del pico de piedra armando un pilar (lo vio Benjamín).
+      const restore = keepFromScaffolding(bot.pathfinder.movements, reserve.keys());
+      try {
+        const at = table.block.position;
+        await gotoGoal(bot, new goals.GoalNear(at.x, at.y, at.z, 2), signal, 20_000);
+      } catch (error) {
+        if (isAbortError(error) || table.placed) throw error;
+        // No llega a la mesa que vio (desde una cueva, por ejemplo): poner una propia aquí,
+        // como haría un jugador, si alcanza sin tocar lo reservado.
+        log.warn('No llegué a la mesa de crafteo: pongo una aquí', error);
+        table = await ensureCraftingTable(ctx, reserve, true);
+        if ('error' in table) {
+          return { ok: false, message: `No llegué a la mesa de crafteo y ${table.error}.` };
+        }
+      } finally {
+        restore();
+      }
       await runCraft(ctx, recipe, args.count, table.block);
       const note = table.placed ? ' (puse una mesa de crafteo aquí)' : '';
       return done(countTargets() - before, madeName(recipe), note);
@@ -385,12 +393,16 @@ function craftHint(bot: Bot, missing: Missing[]): string {
 async function ensureCraftingTable(
   ctx: ToolContext,
   reserve: Map<number, number>,
+  /** Poner una propia aunque haya otra cerca (porque no se llega a esa). */
+  ignoreNearby = false,
 ): Promise<{ block: Block; placed: boolean } | { error: string }> {
   const { bot, signal, log } = ctx;
   const tableBlockId = bot.registry.blocksByName.crafting_table!.id;
   const tableItemId = bot.registry.itemsByName.crafting_table!.id;
 
-  const nearby = bot.findBlock({ matching: tableBlockId, maxDistance: TABLE_SEARCH_RADIUS });
+  const nearby = ignoreNearby
+    ? null
+    : bot.findBlock({ matching: tableBlockId, maxDistance: TABLE_SEARCH_RADIUS });
   if (nearby) return { block: nearby, placed: false };
 
   if (bot.inventory.count(tableItemId, null) === 0) {

@@ -16,6 +16,8 @@
  *      solo (reflejo anti-ahogo) y no pierde vida.
  *   D. Terreno plano con la piedra solo bajo tierra (nada a la vista) → "junta 3 piedra" cava
  *      una escalera, junta los adoquines y vuelve a subir sin lastimarse.
+ *   E. En un hoyo de 3 con escalera de salida y 8 adoquines, "ven" → sale caminando por la
+ *      escalera (no arma un pilar con los adoquines).
  * Al terminar borra la arena y los ítems sueltos.
  *
  * Requisitos: servidor encendido y agente conectado. Mejor con la IA apagada (si un comando
@@ -121,6 +123,16 @@ async function buildArena(rcon: RconOptions, ox: number, oz: number): Promise<Ar
     FILLED,
   );
   await rconExpect(rcon, `fill ${box([ox + 4, y - 5, oz - 10, ox + 8, y, oz - 6])} water`, FILLED);
+  // Luz en el borde: en un bioma frío la superficie se congelaba y el bot no podía salir (el
+  // hielo no se forma con luz de bloque >= 10).
+  for (const [lx, lz] of [
+    [ox + 3, oz - 8],
+    [ox + 9, oz - 8],
+    [ox + 6, oz - 11],
+    [ox + 6, oz - 5],
+  ] as const) {
+    await rconExpect(rcon, `setblock ${lx} ${y} ${lz} glowstone`, /changed|cambi/i);
+  }
 
   return { ox, oz, buriedStone, poolGravel, wellBottom: { x: ox + 6.5, y: y - 5, z: oz - 7.5 } };
 }
@@ -297,6 +309,46 @@ async function main(): Promise<void> {
         digHealth.min >= digHealth.start,
       `pies en y=${feetAfter?.y.toFixed(2) ?? '?'} (superficie: ${y + 1}); vida al inicio ` +
         `${digHealth.start ?? '?'}, mínima ${digHealth.min}`,
+    );
+
+    // ── E. Sale de un hoyo caminando, no armando un pilar con lo que juntó ─────
+    // Benjamín: "para salir de la cueva ocupó los bloques de piedra que había picado para
+    // subir". Hoyo de 3 con una escalera de salida al este; el probador lo llama desde el oeste
+    // (dar la vuelta es más largo que armar un pilar de 3, que antes le salía más barato).
+    await rconExpect(
+      rcon,
+      `fill ${box([ox + 5, y - 4, oz - 1, ox + 11, y - 1, oz + 4])} dirt`,
+      FILLED,
+    );
+    await rconExpect(rcon, `fill ${box([ox + 7, y - 2, oz + 1, ox + 8, y, oz + 2])} air`, FILLED);
+    await rconExpect(rcon, `fill ${box([ox + 9, y - 1, oz + 1, ox + 9, y, oz + 2])} air`, FILLED);
+    await rconExpect(rcon, `fill ${box([ox + 10, y, oz + 1, ox + 10, y, oz + 2])} air`, FILLED);
+    await rconCommand(rcon, `clear ${agentName}`);
+    await rconCommand(rcon, `give ${agentName} cobblestone 8`);
+    await rconCommand(rcon, `tp ${agentName} ${ox + 7.5} ${y - 2} ${oz + 1.5}`);
+    await rconCommand(rcon, `tp ${TESTER_NAME} ${ox + 3.5} ${y + 1} ${oz + 1.5}`);
+    await sleep(2500);
+    // Que de verdad esté en el hoyo antes de llamarlo (si no, la prueba no prueba nada).
+    const inPit = (bot.players[agentName]?.entity?.position.y ?? Infinity) < y;
+    started = Date.now();
+    bot.chat('@bot ven');
+    // Llegó = en la superficie y a menos de 3 bloques del probador.
+    const arrivedUp = (): boolean => {
+      const agentPos = bot.players[agentName]?.entity?.position;
+      return (
+        agentPos !== undefined &&
+        agentPos.y >= y + 0.9 &&
+        agentPos.distanceTo(bot.entity.position) <= 3
+      );
+    };
+    const arrived = await waitFor(arrivedUp, 40_000, 250);
+    seconds = ((Date.now() - started) / 1000).toFixed(0);
+    const cobbleLeft = await countItems(rcon, agentName, 'minecraft:cobblestone');
+    record(
+      'Sale de un hoyo caminando (no arma un pilar con sus adoquines)',
+      inPit && arrived && cobbleLeft === 8,
+      `estaba en el hoyo: ${String(inPit)}; llegó arriba: ${String(arrived)} en ${seconds} s; ` +
+        `adoquines: ${cobbleLeft} de 8`,
     );
   } finally {
     bot.chat('@bot para');
